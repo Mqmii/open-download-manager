@@ -34,7 +34,12 @@
  */
 (() => {
   const TAG = 'odm-mse';
-  const isMedia = (u) => /fbcdn\.net|cdninstagram\.com/.test(u || '');
+  // Narrow to Meta DASH video/audio URLs only — fbcdn/cdninstagram also serve
+  // every image, font, and JS bundle on Instagram/Facebook.
+  const isMedia = (u) => {
+    if (!u || !/(?:^|\/\/)[^/]*?(?:fbcdn\.net|cdninstagram\.com)\//i.test(u)) return false;
+    return /[?&](?:efg|bytestart|byteend)=/i.test(u) || /\.mp4(?:$|[?#])/i.test(u);
+  };
   const MAX_PREFIXES = 300;      // bounded: this runs for the page's lifetime
   const MAX_URLS_PER_BUFFER = 6; // enough to identify; stop bookkeeping after
   const MAX_BLOBS = 64;          // FIFO cap on remembered MediaSources
@@ -98,40 +103,71 @@
     } catch (err) { /* nothing to do */ }
   });
 
-  // --- fetch: proxy the body stream and tag the chunks ----------------------
+  // --- fetch: lazily intercept body / arrayBuffer without locking eagerly ---
+  // Eagerly calling res.body.getReader() locks the underlying C++ body stream,
+  // causing res.arrayBuffer(), res.blob(), res.text(), and res.clone() to throw
+  // TypeError. Interception is therefore deferred until the caller chooses how
+  // it wants to read the response.
   const origFetch = window.fetch;
   window.fetch = async function (...args) {
     const res = await origFetch.apply(this, args);
     let url = '';
     try {
-      url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+      const a0 = args[0];
+      url = typeof a0 === 'string'
+        ? a0
+        : (a0 instanceof URL ? a0.href : (a0 && a0.url) || '');
     } catch (e) { /* leave empty */ }
     if (!isMedia(url)) return res;
     try {
-      const body = res.body;
-      if (!body) return res;
-      const reader = body.getReader();
-      let head = '', total = 0;
-      const proxied = new ReadableStream({
-        async pull(ctrl) {
-          const { done, value } = await reader.read();
-          if (done) {
-            // The key is only complete now: the player appends the whole
-            // response, so the append's length must equal the total.
-            if (head) remember(total + ':' + head, url);
-            ctrl.close();
-            return;
+      const bodyDesc = Object.getOwnPropertyDescriptor(Response.prototype, 'body');
+      if (bodyDesc && bodyDesc.get) {
+        let proxiedBody = null;
+        Object.defineProperty(res, 'body', {
+          configurable: true,
+          get() {
+            if (proxiedBody) return proxiedBody;
+            const origBody = bodyDesc.get.call(this);
+            if (!origBody) return origBody;
+            const reader = origBody.getReader();
+            let head = '', total = 0;
+            proxiedBody = new ReadableStream({
+              async pull(ctrl) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  if (head) remember(total + ':' + head, url);
+                  ctrl.close();
+                  return;
+                }
+                try {
+                  bufUrl.set(value.buffer, url);
+                  total += value.byteLength;
+                  // Accumulate up to 64 bytes (128 hex chars) across small initial chunks.
+                  if (head.length < 128) {
+                    const need = (128 - head.length) >> 1;
+                    head += hex(value, need);
+                  }
+                } catch (e) { /* tagging is best-effort */ }
+                ctrl.enqueue(value);
+              },
+              cancel(reason) { try { return reader.cancel(reason); } catch (e) {} }
+            });
+            return proxiedBody;
           }
+        });
+      }
+
+      const origAB = res.arrayBuffer;
+      if (typeof origAB === 'function') {
+        res.arrayBuffer = async function () {
+          const ab = await origAB.call(this);
           try {
-            bufUrl.set(value.buffer, url);
-            total += value.byteLength;
-            if (!head) head = hex(value, 64);
+            bufUrl.set(ab, url);
+            remember(ab.byteLength + ':' + hex(new Uint8Array(ab), 64), url);
           } catch (e) { /* tagging is best-effort */ }
-          ctrl.enqueue(value);
-        },
-        cancel(reason) { try { reader.cancel(reason); } catch (e) {} }
-      });
-      Object.defineProperty(res, 'body', { get: () => proxied });
+          return ab;
+        };
+      }
     } catch (e) { /* a failed hook must never break playback */ }
     return res;
   };
@@ -147,7 +183,14 @@
   const origAddSB = MediaSource.prototype.addSourceBuffer;
   MediaSource.prototype.addSourceBuffer = function (mime) {
     const sb = origAddSB.call(this, mime);
-    try { sb.__odm = { blob: msUrl.get(this) || '', mime: String(mime || ''), urls: [] }; } catch (e) {}
+    try {
+      sb.__odm = {
+        ms: this,
+        blob: msUrl.get(this) || '',
+        mime: String(mime || ''),
+        urls: []
+      };
+    } catch (e) {}
     return sb;
   };
 
@@ -167,7 +210,8 @@
         }
         if (url && !rec.urls.includes(url)) {
           rec.urls.push(url);
-          // The blob url is only known once createObjectURL ran; re-read it.
+          // Resolve the blob url lazily in case addSourceBuffer ran before createObjectURL.
+          if (!rec.blob && rec.ms) rec.blob = msUrl.get(rec.ms) || '';
           report(rec.blob, rec.mime, url);
         }
       }

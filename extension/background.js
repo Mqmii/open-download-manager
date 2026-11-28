@@ -33,6 +33,14 @@ let connected = false;
 let captureEnabled = true;
 let disabledCaptureSites = [];
 let disabledVideoSites = [];
+let stateLoaded = false;
+
+function fetchWithTimeout(url, opts, timeoutMs) {
+  const ctrl = new AbortController();
+  const id = setTimeout(() => ctrl.abort(), timeoutMs);
+  const merged = Object.assign({}, opts, { signal: ctrl.signal });
+  return fetch(url, merged).finally(() => clearTimeout(id));
+}
 
 function siteHost(urlOrHost) {
   if (!urlOrHost) return '';
@@ -80,7 +88,10 @@ async function loadState() {
   captureEnabled = !!data.captureEnabled;
   disabledCaptureSites = Array.isArray(data.disabledCaptureSites) ? data.disabledCaptureSites : [];
   disabledVideoSites = Array.isArray(data.disabledVideoSites) ? data.disabledVideoSites : [];
+  stateLoaded = true;
 }
+
+const stateReady = loadState();
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
@@ -101,7 +112,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 // ---------------------------------------------------------------------------
 async function ping() {
   try {
-    const r = await fetch(PING_URL, { cache: 'no-store' });
+    const r = await fetchWithTimeout(PING_URL, { cache: 'no-store' }, 1500);
     if (!r.ok) throw new Error('http ' + r.status);
     const j = await r.json();
     if (j && j.token) {
@@ -115,35 +126,48 @@ async function ping() {
   return connected;
 }
 
-// Keep the connection state (and the worker itself) fresh. chrome.alarms is
-// the only MV3-safe periodic mechanism (setInterval dies with the worker).
-chrome.alarms.create(PING_ALARM, { periodInMinutes: 0.5 });
+function ensurePingAlarm() {
+  try {
+    chrome.alarms.get(PING_ALARM, existing => {
+      void chrome.runtime.lastError;
+      if (!existing) chrome.alarms.create(PING_ALARM, { periodInMinutes: 1 });
+    });
+  } catch (e) {}
+}
+
+// Keep the connection state fresh without resetting the alarm on every SW wake.
+ensurePingAlarm();
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === PING_ALARM) ping();
 });
-chrome.runtime.onStartup.addListener(ping);
-chrome.runtime.onInstalled.addListener(async () => {
-  await loadState();
-  await ping();
+chrome.runtime.onStartup.addListener(() => {
+  ensurePingAlarm();
   createMenus();
+  ping();
+});
+chrome.runtime.onInstalled.addListener(async () => {
+  await stateReady;
+  ensurePingAlarm();
+  createMenus();
+  await ping();
 });
 
 // Cold start of the service worker.
-loadState().then(ping);
+stateReady.then(ping);
 
 // ---------------------------------------------------------------------------
 // Context menu: "Download with ODM" on links / media / pages
 // ---------------------------------------------------------------------------
 function createMenus() {
   chrome.contextMenus.removeAll(() => {
+    void chrome.runtime.lastError;
     chrome.contextMenus.create({
       id: 'odm-download',
       title: 'Download with ODM',
       contexts: ['link', 'video', 'audio', 'page']
-    });
+    }, () => { void chrome.runtime.lastError; });
   });
 }
-createMenus(); // harmless if menus already exist (removeAll first)
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== 'odm-download') return;
@@ -152,11 +176,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     notify('ODM', 'This link type is not supported (http/https only).');
     return;
   }
-  const ok = await sendToOdm({
-    url,
-    filename: filenameFromUrl(url),
-    referrer: info.pageUrl || (tab && tab.url) || ''
-  });
+  const referrer = info.pageUrl || (tab && tab.url) || '';
+  // YouTube / Vimeo watch pages resolve through yt-dlp on the native side;
+  // omit filename so the app names the file after the video title instead of "watch".
+  const payload = (isYouTubeVideoUrl(url) || isVimeoVideoUrl(url))
+    ? { url, type: 'ytdlp', referrer: url }
+    : { url, filename: filenameFromUrl(url), referrer };
+  const ok = await sendToOdm(payload);
   if (!ok) {
     notify('ODM is not running',
            'Could not hand off the download. Please start the ODM app first.');
@@ -167,51 +193,77 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 // Download interception
 // ---------------------------------------------------------------------------
 // onDeterminingFilename fires BEFORE Chrome writes anything to disk, which
-// makes it the correct interception point (onCreated would be too late and
-// would leave partial files behind).
-chrome.downloads.onDeterminingFilename.addListener((item /*, suggest */) => {
-  // Synchronous gate only — no awaits allowed here.
-  if (!captureEnabled) return;
-  if (item.byExtId === chrome.runtime.id) return;   // loop prevention
+// makes it the correct interception point. Returning true holds Chrome's file
+// creation while we await MV3 cold-start state and hand off to localhost so
+// disabled sites are never hijacked on a cold wake and small files don't race.
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  if (item.byExtId === chrome.runtime.id) return false;  // loop prevention
   const url = item.finalUrl || item.url || '';
-  if (!/^https?:\/\//i.test(url)) return;           // skip blob:, data:, file:
-  if (!isCaptureAllowedFor([item.referrer, item.url, item.finalUrl])) return;
-  // We never call suggest(): we either cancel (after a successful hand-off)
-  // or leave Chrome's download completely untouched.
-  takeOver(item, url);
+  if (!/^https?:\/\//i.test(url)) return false;          // skip blob:, data:, file:
+  // Fast synchronous bail-out when state is already warm and capture is off.
+  if (stateLoaded) {
+    if (!captureEnabled) return false;
+    if (!isCaptureAllowedFor([item.referrer, item.url, item.finalUrl])) return false;
+  }
+  takeOver(item, url, suggest);
+  return true;
 });
 
-async function takeOver(item, url) {
-  if (!item.referrer && disabledCaptureSites.length) {
-    try {
-      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-      if (tab && tab.url && isSiteDisabled(tab.url, disabledCaptureSites)) return;
-    } catch (e) {}
-  }
-  const ok = await sendToOdm({
-    url,
-    filename: baseName(item.filename || '') || filenameFromUrl(url),
-    referrer: item.referrer || ''
-  });
+async function takeOver(item, url, suggest) {
+  let suggested = false;
+  const releaseToChrome = () => {
+    if (suggested) return;
+    suggested = true;
+    try { if (typeof suggest === 'function') suggest(); } catch (e) {}
+  };
 
-  if (!ok) {
-    // App not reachable: Chrome keeps downloading — no data loss.
-    notify('ODM is not running',
-           'Could not take over the download; Chrome keeps downloading. ' +
-           'Start the ODM app to enable takeover.');
-    return;
-  }
+  try {
+    await stateReady;
+    if (!captureEnabled) { releaseToChrome(); return; }
+    if (!isCaptureAllowedFor([item.referrer, item.url, item.finalUrl])) {
+      releaseToChrome();
+      return;
+    }
+    if (!item.referrer && disabledCaptureSites.length) {
+      try {
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (tab && tab.url && isSiteDisabled(tab.url, disabledCaptureSites)) {
+          releaseToChrome();
+          return;
+        }
+      } catch (e) {}
+    }
 
-  // Hand-off accepted — NOW cancel Chrome's download (in this order!).
-  try { await chrome.downloads.cancel(item.id); } catch (e) {}
-  try { await chrome.downloads.removeFile(item.id); } catch (e) {}
-  try { await chrome.downloads.erase(item.id); } catch (e) {}
+    const ok = await sendToOdm({
+      url,
+      filename: baseName(item.filename || '') || filenameFromUrl(url),
+      referrer: item.referrer || ''
+    });
+
+    if (!ok) {
+      // App not reachable: Chrome keeps downloading — no data loss.
+      releaseToChrome();
+      notify('ODM is not running',
+             'Could not take over the download; Chrome keeps downloading. ' +
+             'Start the ODM app to enable takeover.');
+      return;
+    }
+
+    // Hand-off accepted — cancel Chrome's download before any bytes hit disk.
+    suggested = true;
+    try { await chrome.downloads.cancel(item.id); } catch (e) {}
+    try { await chrome.downloads.removeFile(item.id); } catch (e) {}
+    try { await chrome.downloads.erase({ id: item.id }); } catch (e) {}
+  } catch (e) {
+    releaseToChrome();
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Bridge communication
 // ---------------------------------------------------------------------------
 async function sendToOdm(payload) {
+  await stateReady;
   if (!connected || !token) await ping();
   if (!connected || !token) return false;
 
@@ -225,14 +277,14 @@ async function sendToOdm(payload) {
         payload.cookieJar = jar.jar;
       }
       if (!payload.userAgent) payload.userAgent = navigator.userAgent;
-      const r = await fetch(ADD_URL, {
+      const r = await fetchWithTimeout(ADD_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-ODM-Token': token
         },
         body: JSON.stringify(payload)
-      });
+      }, 2500);
       if (r.ok) return true;
       if (r.status === 401 && attempt === 0) {
         token = null;
@@ -249,30 +301,54 @@ async function sendToOdm(payload) {
 }
 
 // Quality menu for one video. The app answers this by running yt-dlp, which
-// costs a second or two and blocks its single-threaded bridge, so the answer
-// is cached per video URL: the panel asks once, not on every hover. The cache
-// dies with the service worker, which is exactly the right lifetime — a
-// re-asked question is cheap, a stale quality list is not.
+// costs a second or two, so the answer is cached per video URL and concurrent
+// requests for the same URL share one in-flight promise.
 const ytFormatCache = new Map();
+const ytFormatInFlight = new Map();
 
 async function ytHeights(url) {
   if (ytFormatCache.has(url)) return ytFormatCache.get(url);
-  if (!connected || !token) await ping();
-  if (!connected || !token) return [];
-  try {
-    const r = await fetch(YTFMT_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-ODM-Token': token },
-      body: JSON.stringify({ url })
-    });
-    if (!r.ok) return [];
-    const j = await r.json();
-    const heights = Array.isArray(j.heights) ? j.heights : [];
-    ytFormatCache.set(url, heights);
-    if (ytFormatCache.size > 32) ytFormatCache.delete(ytFormatCache.keys().next().value);
-    return heights;
-  } catch (e) {
+  if (ytFormatInFlight.has(url)) return ytFormatInFlight.get(url);
+
+  const pending = (async () => {
+    await stateReady;
+    if (!connected || !token) await ping();
+    if (!connected || !token) return [];
+    for (let attempt = 0; attempt < 2; ++attempt) {
+      try {
+        const r = await fetchWithTimeout(YTFMT_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-ODM-Token': token },
+          body: JSON.stringify({ url })
+        }, 15000);
+        if (r.status === 401 && attempt === 0) {
+          token = null;
+          await ping();
+          if (!connected || !token) return [];
+          continue;
+        }
+        if (!r.ok) return [];
+        const j = await r.json();
+        const heights = Array.isArray(j.heights) ? j.heights : [];
+        // Only cache non-empty results so a transient 503 or offline app does
+        // not lock out the quality menu for the rest of the session.
+        if (heights.length) {
+          ytFormatCache.set(url, heights);
+          if (ytFormatCache.size > 32) ytFormatCache.delete(ytFormatCache.keys().next().value);
+        }
+        return heights;
+      } catch (e) {
+        return [];
+      }
+    }
     return [];
+  })();
+
+  ytFormatInFlight.set(url, pending);
+  try {
+    return await pending;
+  } finally {
+    ytFormatInFlight.delete(url);
   }
 }
 
@@ -445,14 +521,15 @@ function headerValue(headers, name) {
 // HLS/CMAF handling for Reddit and streaming sites is untouched. Progressive
 // files on the same CDNs (no range params, no dash_ tag) still classify as
 // plain video below.
-function fbDashInfo(url) {
+function fbDashInfo(url, parsedUrl) {
   try {
-    const u = new URL(url);
+    const u = parsedUrl ? new URL(parsedUrl.href) : new URL(url);
     if (!/(^|\.)(fbcdn\.net|cdninstagram\.com)$/.test(u.hostname)) return null;
     let tag = '', assetId = '', bitrate = 0, dur = 0;
     const efg = u.searchParams.get('efg');
     if (efg) {
-      const j = JSON.parse(atob(efg));
+      const b64 = efg.replace(/-/g, '+').replace(/_/g, '/');
+      const j = JSON.parse(atob(b64));
       tag = String(j.vencode_tag || '');
       assetId = String(j.xpv_asset_id || '');
       bitrate = Number(j.bitrate) || 0;
@@ -483,37 +560,62 @@ function fbDashInfo(url) {
 // ever marks THAT this tab is playing Vimeo. Progressive .mp4 and .m3u8 on
 // the same CDN deliberately do NOT match: our own engines download those
 // directly, which beats a yt-dlp detour.
-function isVimeoStreamUrl(url) {
-  let u;
-  try { u = new URL(url); } catch (e) { return false; }
+function isVimeoStreamUrl(url, parsedUrl) {
+  let u = parsedUrl;
+  if (!u) {
+    try { u = new URL(url); } catch (e) { return false; }
+  }
   if (!/(^|\.)vimeocdn\.com$/i.test(u.hostname)) return false;
   const p = u.pathname;
-  return p.includes('/v2/playlist/') || p.includes('/v2/remux/') ||
+  // Adaptive segments live under /v2/remux/ or /v2/drm/.../remux/.
+  return p.includes('/v2/playlist/') || p.includes('/remux/') ||
          p.endsWith('.mpd');
 }
 
 // Returns {kind, ext} for a media response, or null when not list-worthy.
 function classifyMedia(url, mime) {
   mime = (mime || '').toLowerCase();
-  const ext = extOfUrl(url);
-  let host = '', path = '';
+  // Fast reject common non-media subresources before allocating a URL object.
+  if (mime) {
+    const semi = mime.indexOf(';');
+    const baseMime = semi >= 0 ? mime.slice(0, semi).trim() : mime.trim();
+    if (baseMime.startsWith('text/') || baseMime.startsWith('image/') ||
+        baseMime.startsWith('font/') ||
+        baseMime === 'application/javascript' ||
+        baseMime === 'application/x-javascript' ||
+        baseMime === 'application/ecmascript' ||
+        (baseMime === 'application/json' && !url.includes('vimeocdn.com'))) {
+      return null;
+    }
+  }
+  let u = null, host = '', path = '', ext = '';
   try {
-    const u = new URL(url);
+    u = new URL(url);
     host = u.hostname;
     path = u.pathname;
+    const dot = path.lastIndexOf('.');
+    if (dot >= 0) ext = path.slice(dot + 1).toLowerCase().replace(/[^a-z0-9].*$/, '');
   } catch (e) { /* leave empty */ }
 
   if (ext === 'm3u8' || mime.includes('mpegurl'))
     return { kind: 'hls', ext: ext || 'm3u8' };
   // Checked before the generic .mpd rule: a Vimeo manifest is nothing the
   // app can fetch, and 'dash' used to park it on "coming soon" forever.
-  if (isVimeoStreamUrl(url))
+  if (isVimeoStreamUrl(url, u))
     return { kind: 'vimeo', ext: 'mp4' };
   if (ext === 'mpd' || mime.includes('dash+xml'))
     return { kind: 'dash', ext: ext || 'mpd' };
-  if (fbDashInfo(url)) return { kind: 'dash', ext: 'mp4' };
+  if (host.endsWith('fbcdn.net') || host.endsWith('cdninstagram.com')) {
+    if (fbDashInfo(url, u)) return { kind: 'dash', ext: 'mp4' };
+  }
   if (host.includes('googlevideo.') && path.startsWith('/videoplayback'))
     return { kind: 'youtube', ext: 'mp4' };
+  // YouTube's static /s/ tree holds UI sound effects (voice-search beeps),
+  // never user media — skip them so watch pages don't show 4 stray MP3s.
+  if ((host === 'youtube.com' || host.endsWith('.youtube.com')) &&
+      path.startsWith('/s/')) {
+    return null;
+  }
   if (SKIP_EXT.has(ext) || mime === 'video/mp2t') return null;  // segment flood
   if (mime.startsWith('video/') || VIDEO_EXT.has(ext))
     return { kind: 'video', ext: ext || 'mp4' };
@@ -649,8 +751,12 @@ function sizeOfRung(u) {
   if (hit) return hit;
   const pending = (async () => {
     try {
-      const r = await fetch(u, { method: 'HEAD', cache: 'no-store' });
-      return r.ok ? Number(r.headers.get('content-length')) || 0 : 0;
+      const r = await fetchWithTimeout(u, { method: 'HEAD', cache: 'no-store' }, 8000);
+      if (!r.ok) {
+        rungSize.delete(u);       // transient error: allow retry later
+        return 0;
+      }
+      return Number(r.headers.get('content-length')) || 0;
     } catch (e) {
       rungSize.delete(u);       // transient failure: allow a later retry
       return 0;
@@ -664,12 +770,23 @@ function sizeOfRung(u) {
 async function enrichMetaDash(tabId, item) {
   if (!item.paired || item.sizing) return;
   item.sizing = true;
-  const [v, a] = await Promise.all([sizeOfRung(item.videoUrl), sizeOfRung(item.audioUrl)]);
-  item.sizing = false;
-  if (!v) return;
-  item.size = v + a;
-  persistTabMedia(tabId);
-  notifyTabMedia(tabId);
+  const epoch = currentEpoch(tabId);
+  try {
+    for (;;) {
+      const pairKey = item.videoUrl + '|' + item.audioUrl;
+      const [v, a] = await Promise.all([sizeOfRung(item.videoUrl), sizeOfRung(item.audioUrl)]);
+      if (currentEpoch(tabId) !== epoch) break;
+      if (v) {
+        item.size = v + a;
+        persistTabMedia(tabId);
+        notifyTabMedia(tabId);
+      }
+      // If a higher-bitrate rung arrived while HEAD was in flight, re-measure once.
+      if (pairKey === item.videoUrl + '|' + item.audioUrl) break;
+    }
+  } finally {
+    item.sizing = false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -684,12 +801,14 @@ async function enrichMetaDash(tabId, item) {
 async function enrichHls(tabId, item) {
   if (item.enriched) return;
   item.enriched = true;                 // single attempt per entry
+  const epoch = currentEpoch(tabId);
   let body = '';
   try {
-    const r = await fetch(item.url, { credentials: 'include' });
+    const r = await fetchWithTimeout(item.url, { credentials: 'include' }, 10000);
     if (!r.ok) return;
     body = await r.text();
   } catch (e) { return; }
+  if (currentEpoch(tabId) !== epoch) return;
 
   item.master = body.includes('#EXT-X-STREAM-INF');
   if (item.master) {
@@ -740,42 +859,114 @@ function markTracks(tabId) {
   }
 }
 
+// Per-tab epoch incremented on clear/close so in-flight async hydration or
+// enrichment from a prior page can never write stale entries back.
+const tabEpoch = new Map();
+const hydratedTabs = new Set();
+const hydratingTabs = new Map();
+
+function currentEpoch(tabId) {
+  return tabEpoch.get(tabId) || 0;
+}
+
+function storedItemKey(it) {
+  if (it.kind === 'vimeo' && typeof it.url === 'string' && it.url.startsWith('vimeo:')) {
+    return it.url;
+  }
+  if (it.kind === 'youtube' && typeof it.url === 'string' && it.url.startsWith('yt:')) {
+    return it.url;
+  }
+  if (it.kind === 'dash' && it.asset) {
+    return 'fbdash:' + it.asset;
+  }
+  return mediaKey(it.url, it.kind);
+}
+
+function hydrateTabMedia(tabId) {
+  if (hydratedTabs.has(tabId)) return Promise.resolve();
+  const inflight = hydratingTabs.get(tabId);
+  if (inflight) return inflight;
+  const epoch = currentEpoch(tabId);
+  const p = (async () => {
+    try {
+      const data = await chrome.storage.session.get({ [MEDIA_PREFIX + tabId]: [] });
+      if (currentEpoch(tabId) !== epoch) return; // tab navigated or closed while awaiting
+      const stored = Array.isArray(data[MEDIA_PREFIX + tabId]) ? data[MEDIA_PREFIX + tabId] : [];
+      if (stored.length) {
+        let m = mediaCache.get(tabId);
+        if (!m) { m = new Map(); mediaCache.set(tabId, m); }
+        let dirs = trackDirs.get(tabId);
+        for (const it of stored) {
+          if (!it || !it.url) continue;
+          const k = storedItemKey(it);
+          if (!m.has(k)) m.set(k, it);
+          if (it.kind === 'hls' && it.master) {
+            const d = urlDir(it.url);
+            if (d) {
+              if (!dirs) { dirs = new Set(); trackDirs.set(tabId, dirs); }
+              dirs.add(d);
+            }
+          }
+        }
+        if (dirs) markTracks(tabId);
+      }
+      hydratedTabs.add(tabId);
+    } catch (e) {
+      if (currentEpoch(tabId) === epoch) hydratedTabs.add(tabId);
+    } finally {
+      if (hydratingTabs.get(tabId) === p) hydratingTabs.delete(tabId);
+    }
+  })();
+  hydratingTabs.set(tabId, p);
+  return p;
+}
+
 // Debounced write-through to session storage (survives SW restarts).
 function persistTabMedia(tabId) {
+  if (!hydratedTabs.has(tabId)) hydrateTabMedia(tabId);
   clearTimeout(persistTimers.get(tabId));
-  persistTimers.set(tabId, setTimeout(() => {
+  const epoch = currentEpoch(tabId);
+  persistTimers.set(tabId, setTimeout(async () => {
     persistTimers.delete(tabId);
+    await hydrateTabMedia(tabId);
+    if (currentEpoch(tabId) !== epoch || !mediaCache.has(tabId)) return;
     const m = mediaCache.get(tabId);
     const items = m ? [...m.values()] : [];
     try {
-      chrome.storage.session.set({ [MEDIA_PREFIX + tabId]: items });
+      const p = chrome.storage.session.set({ [MEDIA_PREFIX + tabId]: items });
+      if (p && p.catch) p.catch(() => {});
     } catch (e) { /* storage.session unavailable (old Chrome) */ }
   }, 300));
 }
 
 async function getTabMedia(tabId) {
-  if (mediaCache.has(tabId)) return [...mediaCache.get(tabId).values()];
-  try {
-    const data = await chrome.storage.session.get({ [MEDIA_PREFIX + tabId]: [] });
-    const items = data[MEDIA_PREFIX + tabId] || [];
-    const m = new Map();
-    for (const it of items) m.set(mediaKey(it.url, it.kind), it);
-    mediaCache.set(tabId, m);
-    return items;
-  } catch (e) {
-    return [];
-  }
+  await hydrateTabMedia(tabId);
+  const m = mediaCache.get(tabId);
+  return m ? [...m.values()] : [];
 }
 
-function clearTabMedia(tabId) {
+function clearTabMedia(tabId, skipBadge) {
+  tabEpoch.set(tabId, currentEpoch(tabId) + 1);
+  clearTimeout(persistTimers.get(tabId));
+  persistTimers.delete(tabId);
+  clearTimeout(notifyTimers.get(tabId));
+  notifyTimers.delete(tabId);
+  hydratingTabs.delete(tabId);
+  hydratedTabs.add(tabId);
   mediaCache.delete(tabId);
   trackStems.delete(tabId);
   trackDirs.delete(tabId);
-  try { chrome.storage.session.remove(MEDIA_PREFIX + tabId); } catch (e) {}
-  updateBadge(tabId);
+  try {
+    const p = chrome.storage.session.remove(MEDIA_PREFIX + tabId);
+    if (p && p.catch) p.catch(() => {});
+  } catch (e) {}
+  if (!skipBadge) updateBadge(tabId);
 }
 
-chrome.tabs.onRemoved.addListener(clearTabMedia);
+chrome.tabs.onRemoved.addListener(tabId => {
+  clearTabMedia(tabId, true);
+  hydratedTabs.delete(tabId);
+});
 
 function updateBadge(tabId) {
   const m = mediaCache.get(tabId);
@@ -811,10 +1002,16 @@ function notifyTabMedia(tabId) {
 chrome.webRequest.onHeadersReceived.addListener(
   details => {
     if (details.tabId < 0) return;          // not a real tab (worker/prerender)
+    if (details.method === 'OPTIONS' || details.method === 'HEAD') return;
+    const status = details.statusCode || 0;
+    if (status < 200 || status >= 300) return;
     if (details.type === 'main_frame') {
-      // New page -> old findings are stale. The request itself may still be
-      // a media document (user opened an .mp4 link directly), so keep going.
-      clearTabMedia(details.tabId);
+      // Only clear on a real document navigation: a 204 or an attachment
+      // download leaves the tab on its current page.
+      const disp = headerValue(details.responseHeaders, 'content-disposition');
+      if (status !== 204 && !/\battachment\b/i.test(disp)) {
+        clearTabMedia(details.tabId);
+      }
     }
     const mime = headerValue(details.responseHeaders, 'content-type');
     const cls = classifyMedia(details.url, mime);
@@ -832,6 +1029,9 @@ chrome.webRequest.onHeadersReceived.addListener(
         size = parseInt(headerValue(details.responseHeaders, 'content-length'), 10) || 0;
       }
     }
+    // CMAF/fMP4 initialization segments (#EXT-X-MAP on X.com & co.) arrive as
+    // video/mp4 with 600-2000 byte ftyp+moov headers and zero media frames.
+    if (cls.kind === 'video' && size > 0 && size < 4096) return;
 
     addMedia(details.tabId, {
       url: details.url,

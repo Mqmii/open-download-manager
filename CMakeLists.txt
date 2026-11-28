@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.15.0)
 
 project(ODM
         LANGUAGES C CXX
-        VERSION 0.4.0)
+        VERSION 0.4.1)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -147,8 +147,13 @@ if(ODM_BUILD_TESTS)
     # Asserts a Vimeo stream is recognized by the sniffer and handed to the
     # app as a yt-dlp page resolve. Vimeo's manifest is a playlist.json on
     # vimeocdn — none of the shapes the sniffer knew — so the panel sat on
-    # "Searching for stream..." forever. Runs under Node; no network access.
+    # Asserts a Vimeo stream reaches the app as a yt-dlp page hand-off instead
+    # of stalling on "Searching for stream..." forever. Runs under Node; no network access.
     odm_add_js_test(vimeo_handoff tools/vimeo_handoff_test.js)
+
+    # Asserts MV3 cold-start download gating, session hydration, sniffer noise
+    # filtering, non-locking MSE probe, idle tab polling, and popup site rules.
+    odm_add_js_test(extension_behavior tools/extension_behavior_test.js)
 
     # Asserts every curl handle carries the revocation-soft-fail TLS policy:
     # Schannel's default hard-fail killed downloads (MediaFire's CDN) whose

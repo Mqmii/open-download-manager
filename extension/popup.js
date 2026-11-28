@@ -56,14 +56,22 @@ function isSiteDisabled(host, list) {
 function setSiteDisabled(host, list, disabled) {
   const clean = (Array.isArray(list) ? list : [])
     .map(siteHost)
-    .filter(d => d && !(host === d || host.endsWith('.' + d)));
+    .filter(d => {
+      if (!d) return false;
+      if (host === d || host.endsWith('.' + d)) return false;
+      // When disabling a parent domain, drop redundant narrower subdomains too.
+      if (disabled && d.endsWith('.' + host)) return false;
+      return true;
+    });
   if (disabled && host) clean.push(host);
   return clean;
 }
 
 async function refreshStatus() {
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 1500);
   try {
-    const r = await fetch(PING_URL, { cache: 'no-store' });
+    const r = await fetch(PING_URL, { cache: 'no-store', signal: ctrl.signal });
     if (!r.ok) throw new Error('http ' + r.status);
     const j = await r.json();
     dot.className = 'dot on';
@@ -71,6 +79,8 @@ async function refreshStatus() {
   } catch (e) {
     dot.className = 'dot off';
     text.textContent = 'ODM is not running';
+  } finally {
+    clearTimeout(tid);
   }
 }
 

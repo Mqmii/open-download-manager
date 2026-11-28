@@ -55,11 +55,16 @@
     ytHeightsPending = key;
     chrome.runtime.sendMessage({ t: 'ODM_YT_FORMATS', pageUrl: key })
       .then(r => {
-        ytHeightsPending = '';
-        ytHeights.set(key, (r && Array.isArray(r.heights)) ? r.heights : []);
-        if (visible) render(itemsCache);   // the menu can fill in now
+        if (ytHeightsPending === key) ytHeightsPending = '';
+        const list = (r && Array.isArray(r.heights)) ? r.heights : [];
+        // Only cache non-empty results so starting ODM later populates the menu.
+        if (list.length) {
+          ytHeights.set(key, list);
+          if (ytHeights.size > 32) ytHeights.delete(ytHeights.keys().next().value);
+          if (visible && location.href === key) render(itemsCache);
+        }
       })
-      .catch(() => { ytHeightsPending = ''; });
+      .catch(() => { if (ytHeightsPending === key) ytHeightsPending = ''; });
   }
 
   // blob: url -> Set(xpv_asset_id) reported by mse_probe.js. This is what
@@ -73,7 +78,8 @@
     try {
       const efg = new URL(u).searchParams.get('efg');
       if (!efg) return '';
-      return String(JSON.parse(atob(efg)).xpv_asset_id || '');
+      const b64 = efg.replace(/-/g, '+').replace(/_/g, '/');
+      return String(JSON.parse(atob(b64)).xpv_asset_id || '');
     } catch (e) { return ''; }
   }
 
@@ -102,7 +108,7 @@
       return;
     }
     // The panel can now resolve the hovered video exactly — re-render it.
-    if (changed && visible) queryMedia().then(items => { if (visible) render(items); });
+    if (changed && visible) refreshPanelMedia();
   });
 
   // The probe starts at document_start, this script at document_idle, so the
@@ -121,10 +127,13 @@
   let activeVideo = null;
   let itemsCache = [];
   let visible = false;
+  let feedbackActive = false;
+  let querySeq = 0;
   let hideTimer = 0;
   let feedbackTimer = 0;
   let lastMoveCheck = 0;
   let repositionTimer = 0;
+  let repositionRaf = 0;
 
   function siteHost(urlOrHost) {
     if (!urlOrHost) return '';
@@ -197,34 +206,55 @@
   } catch (e) { /* extension context invalidated after reload */ }
 
   // ---- video discovery ------------------------------------------------------
-  // querySelectorAll does NOT pierce shadow roots (Reddit's <shreddit-player>
-  // nests its <video> two shadow trees deep). Walk open shadow roots too, but
-  // cache the result — a full-tree walk on every 150ms mousemove would hurt.
-  const SCAN_TTL = 1000;
-  let scanCache = [];
-  let scanAt = 0;
+  // Light-DOM videos come from the live O(1) HTMLCollection; open shadow roots
+  // (Reddit's <shreddit-player> & co.) are discovered lazily and cached so
+  // background tabs or plain pages never run querySelectorAll('*') in a loop.
+  const SHADOW_TTL = 2500;
+  const lightVideos = document.getElementsByTagName('video');
+  let shadowCache = [];
+  let shadowScanAt = 0;
+  let pageHasShadow = false;
 
-  function collectVideos(root, out) {
-    root.querySelectorAll('video').forEach(v => out.push(v));
-    root.querySelectorAll('*').forEach(el => {
-      if (el.shadowRoot) collectVideos(el.shadowRoot, out);
-    });
+  function collectShadowVideos(root, out, depth) {
+    if (depth > 6) return;
+    if (root !== document) {
+      const vids = root.querySelectorAll('video');
+      for (let i = 0; i < vids.length; i++) out.push(vids[i]);
+    }
+    const nodes = root.querySelectorAll('*');
+    for (let i = 0; i < nodes.length; i++) {
+      const sr = nodes[i].shadowRoot;
+      if (sr) {
+        pageHasShadow = true;
+        collectShadowVideos(sr, out, depth + 1);
+      }
+    }
   }
 
-  function allVideos() {
+  function scanShadowVideos(force) {
     const now = Date.now();
-    if (now - scanAt < SCAN_TTL) return scanCache;
-    scanAt = now;
+    if (!force && now - shadowScanAt < SHADOW_TTL) return shadowCache;
+    shadowScanAt = now;
     const out = [];
-    try { collectVideos(document, out); } catch (e) { /* detached roots */ }
-    scanCache = out;
-    hookPlay(out);
+    try { collectShadowVideos(document, out, 0); } catch (e) { /* detached roots */ }
+    shadowCache = out;
+    if (out.length) hookPlay(out);
     return out;
   }
 
-  function videos() {
+  function allVideos(allowShadowScan) {
     const out = [];
-    for (const v of allVideos()) {
+    for (let i = 0; i < lightVideos.length; i++) out.push(lightVideos[i]);
+    if (allowShadowScan || pageHasShadow) {
+      const sv = scanShadowVideos(false);
+      for (let i = 0; i < sv.length; i++) out.push(sv[i]);
+    }
+    return out;
+  }
+
+  function videos(allowShadowScan) {
+    const out = [];
+    for (const v of allVideos(allowShadowScan)) {
       const r = v.getBoundingClientRect();
       if (r.width >= MIN_W && r.height >= MIN_H) out.push({ v, r });
     }
@@ -246,9 +276,158 @@
     }
   }
 
+  function bgAlpha(color) {
+    if (!color || color === 'transparent') return 0;
+    const m = color.match(/^rgba?\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+(?:\s*,\s*([\d.]+))?\s*\)$/);
+    if (!m) return 0;
+    return m[1] === undefined ? 1 : parseFloat(m[1]) || 0;
+  }
+
+  function containsPiercing(ancestor, node) {
+    let cur = node;
+    let depth = 0;
+    while (cur && depth++ < 32) {
+      if (cur === ancestor) return true;
+      if (ancestor.contains && ancestor.contains(cur)) return true;
+      const root = cur.getRootNode ? cur.getRootNode() : null;
+      cur = (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot) ? root.host : null;
+    }
+    return false;
+  }
+
+  function isVideoEligible(v) {
+    if (!v || v.tagName !== 'VIDEO') return false;
+    const r = v.getBoundingClientRect();
+    if (r.width < MIN_W || r.height < MIN_H) return false;
+    try {
+      const cs = getComputedStyle(v);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.05) {
+        return false;
+      }
+    } catch (e) {}
+    return true;
+  }
+
+  // True when an element painted in front of underlying page content is a real
+  // visual barrier (modal dialog, comments pane, sidebar, dimmed fixed backdrop)
+  // rather than a transparent player click-catcher or small control button.
+  function isOccludingLayer(el) {
+    if (!el || el === host || el === document.documentElement || el === document.body) {
+      return false;
+    }
+    try {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+      const op = parseFloat(cs.opacity);
+      if (isFinite(op) && op < 0.3) return false;
+      const a = bgAlpha(cs.backgroundColor) * (isFinite(op) ? op : 1);
+      if (a < 0.3) return false;
+      const r = el.getBoundingClientRect();
+      if (a >= 0.85 && r.width >= MIN_W && r.height >= MIN_H) return true;
+      if (cs.position === 'fixed' && r.width >= innerWidth * 0.5 && r.height >= innerHeight * 0.5) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function collectHitStack(root, x, y, out, seen, depth) {
+    if (!root || typeof root.elementsFromPoint !== 'function' || depth > 6) return;
+    let els;
+    try { els = root.elementsFromPoint(x, y); } catch (e) { return; }
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      if (!el || el === host || seen.has(el)) continue;
+      seen.add(el);
+      if (el.shadowRoot && typeof el.shadowRoot.elementsFromPoint === 'function') {
+        collectHitStack(el.shadowRoot, x, y, out, seen, depth + 1);
+      }
+      out.push(el);
+    }
+  }
+
+  function hitStackAt(x, y) {
+    if (typeof document.elementsFromPoint !== 'function') return null;
+    const out = [];
+    collectHitStack(document, x, y, out, new Set(), 0);
+    return out;
+  }
+
+  // Returns true if another video or an unrelated opaque modal/panel/backdrop
+  // sits in front of `v` at viewport point (x, y).
+  function isVideoOccludedAt(v, x, y, prebuiltStack) {
+    const stack = prebuiltStack || hitStackAt(x, y);
+    if (!stack || !stack.length) return false;
+    for (let i = 0; i < stack.length; i++) {
+      const el = stack[i];
+      if (el === v) return false;
+      if (el.tagName === 'VIDEO' && isVideoEligible(el)) return true;
+      if (containsPiercing(el, v)) return false;
+      if (isOccludingLayer(el)) return true;
+    }
+    return false;
+  }
+
+  function isVideoOccluded(v) {
+    if (!v) return false;
+    const r = v.getBoundingClientRect();
+    const vl = Math.max(0, r.left), vr = Math.min(innerWidth, r.right);
+    const vt = Math.max(0, r.top),  vb = Math.min(innerHeight, r.bottom);
+    if (vr - vl < 20 || vb - vt < 20) return true;
+    return isVideoOccludedAt(v, (vl + vr) * 0.5, (vt + vb) * 0.5);
+  }
+
   function videoAtPoint(x, y) {
-    for (const { v, r } of videos()) {
-      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return v;
+    const stack = hitStackAt(x, y);
+    if (stack) {
+      // Pass 1: exact front-to-back paint order via elementsFromPoint so a
+      // modal/lightbox video beats hidden background feed videos behind it,
+      // and hovering an opaque comments pane never wakes a video underneath.
+      for (let i = 0; i < stack.length; i++) {
+        const el = stack[i];
+        if (el.tagName === 'VIDEO' && isVideoEligible(el)) {
+          if (typeof ShadowRoot !== 'undefined' && el.getRootNode() instanceof ShadowRoot) {
+            hookPlay([el]);
+          }
+          return el;
+        }
+        if (isOccludingLayer(el)) break;
+      }
+      // Pass 2: fallback for players that set `pointer-events: none` on <video>
+      // (omitted from elementsFromPoint), still rejecting occluded videos.
+      const cands = [];
+      for (let i = lightVideos.length - 1; i >= 0; i--) cands.push(lightVideos[i]);
+      const sv = scanShadowVideos(false);
+      for (let i = sv.length - 1; i >= 0; i--) cands.push(sv[i]);
+      for (let i = 0; i < cands.length; i++) {
+        const v = cands[i];
+        const r = v.getBoundingClientRect();
+        if (r.width >= MIN_W && r.height >= MIN_H &&
+            x >= r.left && x <= r.right && y >= r.top && y <= r.bottom &&
+            isVideoEligible(v) && !isVideoOccludedAt(v, x, y, stack)) {
+          return v;
+        }
+      }
+      return null;
+    }
+
+    // Fallback when elementsFromPoint is unavailable: check in reverse DOM order.
+    for (let i = lightVideos.length - 1; i >= 0; i--) {
+      const v = lightVideos[i];
+      const r = v.getBoundingClientRect();
+      if (r.width >= MIN_W && r.height >= MIN_H &&
+          x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+        return v;
+      }
+    }
+    const sv = scanShadowVideos(false);
+    for (let i = sv.length - 1; i >= 0; i--) {
+      const v = sv[i];
+      const r = v.getBoundingClientRect();
+      if (r.width >= MIN_W && r.height >= MIN_H &&
+          x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+        return v;
+      }
     }
     return null;
   }
@@ -331,21 +510,58 @@
   }
 
   // ---- show / hide / position ----------------------------------------------
+  // Observe DOM removals only while the panel is actually visible so idle tabs
+  // pay zero MutationObserver cost on React/YouTube/X DOM churn.
+  const detachObserver = new MutationObserver(() => {
+    if (activeVideo && !activeVideo.isConnected) hide();
+  });
+
+  function refreshPanelMedia() {
+    const seq = ++querySeq;
+    const targetVideo = activeVideo;
+    queryMedia(targetVideo).then(items => {
+      if (seq !== querySeq || !visible || activeVideo !== targetVideo) return;
+      itemsCache = items;
+      render(items);
+    });
+  }
+
   function showFor(video) {
-    if (!captureEnabled || isFullscreenLike()) return;
+    if (!captureEnabled || isFullscreenLike(video) || isVideoOccluded(video)) return;
+    const switched = activeVideo !== video;
     activeVideo = video;
     askProbe();                 // pick up bindings made since the last panel
     ensurePanel();
+    if (switched) {
+      clearTimeout(feedbackTimer);
+      feedbackActive = false;
+      if (barEl) barEl.classList.remove('ok', 'err');
+      if (listEl) listEl.hidden = true;
+    }
     visible = true;
     host.style.display = 'block';
+    try {
+      detachObserver.disconnect();
+      if (document.documentElement) {
+        detachObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    } catch (e) {}
     reposition();
-    queryMedia().then(items => { if (visible) render(items); });
+    refreshPanelMedia();
   }
 
   function hide() {
+    ++querySeq;
+    clearTimeout(hideTimer);
+    clearTimeout(feedbackTimer);
+    if (repositionRaf) { cancelAnimationFrame(repositionRaf); repositionRaf = 0; }
+    detachObserver.disconnect();
     visible = false;
+    feedbackActive = false;
     activeVideo = null;
     itemsCache = [];
+    if (barEl) barEl.classList.remove('ok', 'err');
+    if (listEl) listEl.hidden = true;
     if (host) host.style.display = 'none';
   }
 
@@ -363,22 +579,32 @@
   // True fullscreen (Fullscreen API) or a player's CSS fake-fullscreen (a
   // fixed-position ancestor of the video covering the viewport, e.g. JW
   // Player's jw-flag-fullscreen) must hide the panel — the user is watching.
-  function isFullscreenLike() {
-    if (document.fullscreenElement) return true;
+  function isFullscreenLike(videoEl) {
+    if (document.fullscreenElement || document.webkitFullscreenElement) return true;
     // CSS-fake check runs at TOP LEVEL only: inside an iframe a "fake
     // fullscreen" can never exceed the frame (embeds legitimately fill 100%
     // of their frame by design) — there the Fullscreen API is the only signal.
     if (window !== window.top) return false;
-    let el = activeVideo;
-    while (el && el !== document.body && el !== document.documentElement) {
+    let el = videoEl || activeVideo;
+    let depth = 0;
+    while (el && el !== document.body && el !== document.documentElement && depth++ < 24) {
       if (getComputedStyle(el).position === 'fixed') {
         const r = el.getBoundingClientRect();
         if (r.width >= innerWidth * 0.95 && r.height >= innerHeight * 0.95)
           return true;
       }
-      el = el.parentElement;
+      el = el.parentElement ||
+           (el.getRootNode() instanceof ShadowRoot ? el.getRootNode().host : null);
     }
     return false;
+  }
+
+  function scheduleReposition() {
+    if (!visible || repositionRaf) return;
+    repositionRaf = requestAnimationFrame(() => {
+      repositionRaf = 0;
+      reposition();
+    });
   }
 
   // IMPORTANT: left/top need !important — player stylesheets (JW & co.) ship
@@ -389,7 +615,8 @@
     if (isFullscreenLike()) { host.style.display = 'none'; return; }
     if (r.width < MIN_W || r.height < MIN_H ||
         r.bottom < 0 || r.right < 0 ||
-        r.top > innerHeight || r.left > innerWidth) {
+        r.top > innerHeight || r.left > innerWidth ||
+        isVideoOccluded(activeVideo)) {
       host.style.display = 'none';
       return;
     }
@@ -452,33 +679,19 @@
     return dirs;
   }
 
-  async function queryMedia() {
+  async function queryMedia(targetVideo) {
+    const vid = targetVideo || activeVideo;
     let items = [];
     try {
       const resp = await chrome.runtime.sendMessage({ t: 'ODM_MEDIA_QUERY' });
       if (resp && Array.isArray(resp.items)) items = resp.items;
     } catch (e) { /* worker waking up or extension reloaded */ }
 
-    if (!items.length && activeVideo) {
-      // Fallback: plain <video src="https://..."> pages the sniffer missed.
-      // Only currentSrc, and only once the element actually has metadata: this
-      // URL is the one thing in the panel the page picks rather than something
-      // the sniffer observed on the wire, and ODM fetches it with the target
-      // domain's cookies attached. Requiring that the browser already loaded it
-      // means the request we hand over is one the page made on its own anyway —
-      // a hostile page cannot point `src` at an unrelated authenticated
-      // endpoint and have the download turn into a credentialed request.
-      const src = activeVideo.currentSrc || '';
-      if (/^https?:\/\//i.test(src) && activeVideo.readyState >= 1) {
-        items = [{ url: src, kind: 'video', ext: extOf(src) || 'mp4',
-                   size: 0, timeStamp: Date.now() }];
-      }
-    }
     // Pin the list to the hovered video when the page told us which stream
     // is HIS: keep only items from the same CDN directory. No match = that
     // video simply hasn't streamed yet — better an honest "Searching for
     // stream…" than offering a DIFFERENT feed video's file.
-    const dirs = activeVideo ? mediaDirHints(activeVideo) : new Set();
+    const dirs = vid ? mediaDirHints(vid) : new Set();
     if (dirs.size && items.length) {
       // YouTube and Vimeo entries have no CDN directory to match on (their
       // url is a synthetic key, and the real hand-off is the page URL), so
@@ -487,11 +700,23 @@
                                 dirs.has(mediaDir(i.url)));
     }
 
+    if (!items.length && vid) {
+      // Fallback: plain <video src="https://..."> pages the sniffer missed or
+      // served from browser cache. Only currentSrc, and only once the element
+      // actually has metadata so a hostile page cannot trigger a credentialed
+      // download for an unloaded URL.
+      const src = vid.currentSrc || '';
+      if (/^https?:\/\//i.test(src) && vid.readyState >= 1) {
+        items = [{ url: src, kind: 'video', ext: extOf(src) || 'mp4',
+                   size: 0, timeStamp: Date.now() }];
+      }
+    }
+
     // Pin to the video on screen. mediaDirHints() above cannot do it here:
     // Instagram plays through MSE, so the element's src is a blob: url. The
     // MSE probe binds that blob to the clips whose bytes were fed into it, so
     // this is an identity match, not a heuristic.
-    const blob = activeVideo ? (activeVideo.currentSrc || activeVideo.src || '') : '';
+    const blob = vid ? (vid.currentSrc || vid.src || '') : '';
     const bound = blob ? blobAssets.get(blob) : null;
     if (bound && bound.size) {
       const dashItems = items.filter(i => i.kind === 'dash' && i.asset);
@@ -501,10 +726,10 @@
         // than a neighbouring clip — the panel stays in its loading state.
         items = items.filter(i => !(i.kind === 'dash' && i.asset) || own.includes(i));
       }
-    } else if (activeVideo && isFinite(activeVideo.duration) && activeVideo.duration > 0) {
+    } else if (vid && isFinite(vid.duration) && vid.duration > 0) {
       // No binding (clip never played, or the probe missed it): fall back to
       // clip length, which is a guess and is treated as one.
-      const vdur = activeVideo.duration;
+      const vdur = vid.duration;
       const near = i => i.dur && Math.abs(i.dur - vdur) <= 1.5;
       if (items.some(near))
         items = items.filter(i => !(i.kind === 'dash' && i.dur) || near(i));
@@ -525,12 +750,11 @@
     // the panel offered a 6 KB MP3 as the headline choice for a 45 MB video.
     const PRIO = { youtube: 4, vimeo: 4, hls: 3, video: 2, audio: 1 };
     const prio = it => (PRIO[it.kind] || 0) - (it.trackOf ? 1.5 : 0);
-    itemsCache = items.slice().sort((a, b) =>
+    return items.slice().sort((a, b) =>
       (canDownload(b) - canDownload(a)) ||
       (prio(b) - prio(a)) ||
       ((b.size || 0) - (a.size || 0)) ||
       ((b.timeStamp || 0) - (a.timeStamp || 0)));
-    return itemsCache;
   }
 
   // An empty list is NOT a reason to vanish: on HLS sites the manifest only
@@ -540,14 +764,14 @@
     if (!visible || !host) return;
     const p = items[0];
     if (!p) {
-      lblEl.textContent = 'Searching for stream…';
+      if (!feedbackActive) lblEl.textContent = 'Searching for stream…';
       btnEl.disabled = true;
       barEl.classList.add('single');
       listEl.hidden = true;
       reposition();
       return;
     }
-    lblEl.textContent = 'Download ' + shortLabel(p);
+    if (!feedbackActive) lblEl.textContent = 'Download ' + shortLabel(p);
     btnEl.disabled = !canDownload(p);
     // A yt-dlp-routed video (YouTube, Vimeo) is one entry but many choices,
     // so the dropdown has to open even when it is the only thing on the page.
@@ -663,6 +887,7 @@
   function setFeedback(kind) {
     clearTimeout(feedbackTimer);
     barEl.classList.remove('ok', 'err');
+    feedbackActive = true;
     if (!kind) { lblEl.textContent = 'Download…'; return; }
     if (kind === 'ok') {
       barEl.classList.add('ok');
@@ -671,7 +896,11 @@
       barEl.classList.add('err');
       lblEl.textContent = 'ODM is not running!';
     }
-    feedbackTimer = setTimeout(() => { if (visible) render(itemsCache); }, 2200);
+    feedbackTimer = setTimeout(() => {
+      feedbackActive = false;
+      if (barEl) barEl.classList.remove('ok', 'err');
+      if (visible) render(itemsCache);
+    }, 2200);
   }
 
   // ---- small helpers --------------------------------------------------------
@@ -733,45 +962,76 @@
   }, true);
 
   // scroll doesn't bubble, but capture-phase on document still sees it.
-  document.addEventListener('scroll', reposition, { passive: true, capture: true });
-  window.addEventListener('resize', reposition, { passive: true });
+  // Coalesce into rAF so scrolling doesn't force synchronous layout every pixel.
+  document.addEventListener('scroll', scheduleReposition, { passive: true, capture: true });
+  window.addEventListener('resize', scheduleReposition, { passive: true });
   document.addEventListener('fullscreenchange', hide);
+  document.addEventListener('webkitfullscreenchange', hide);
 
-  // Panel must die with its video (SPA players swap elements constantly).
-  new MutationObserver(() => {
-    if (activeVideo && !activeVideo.isConnected) hide();
-  }).observe(document.documentElement, { childList: true, subtree: true });
+  // Close the quality/stream dropdown when clicking outside the panel.
+  document.addEventListener('mousedown', e => {
+    if (visible && listEl && !listEl.hidden && host && e.target !== host) {
+      listEl.hidden = true;
+    }
+  }, true);
+
+  let lastHref = location.href;
+  function checkSpaNav() {
+    if (window !== window.top || location.href === lastHref) return;
+    lastHref = location.href;
+    hide();
+    // The old page's blob: urls are dead; keeping them only grows the map
+    // for the life of the tab. The probe still holds its own bindings, so
+    // askProbe() below repopulates whatever is still on screen.
+    blobAssets.clear();
+    askProbe();
+    try {
+      chrome.runtime.sendMessage({ t: 'ODM_MEDIA_SPA_NAV' },
+        () => chrome.runtime.lastError);
+    } catch (e) { /* extension context invalidated */ }
+  }
+
+  if (window === window.top) {
+    window.addEventListener('popstate', checkSpaNav);
+    window.addEventListener('hashchange', checkSpaNav);
+  }
+
+  // One initial shadow scan on foreground load so autoplaying shadow-DOM
+  // players (Reddit's <shreddit-player>) get play-hooks immediately.
+  if (!document.hidden && captureEnabled) scanShadowVideos(true);
 
   // Players move/resize without firing scroll or resize (theater mode,
-  // sticky players...). Poll cheaply while the panel is visible. When it is
-  // hidden, keep the shadow scan warm instead so play-hooks land on shadow
-  // players even if the mouse never moves (autoplay).
-  // The same tick watches for SPA navigations (Reddit & co. never issue a
-  // real main_frame request): URL changed -> old streams are stale, tell
-  // the sniffer to flush the tab list. Top frame only.
-  let lastHref = location.href;
-  repositionTimer = setInterval(() => {
-    if (visible) reposition(); else allVideos();
-    if (window === window.top && location.href !== lastHref) {
-      lastHref = location.href;
-      hide();
-      // The old page's blob: urls are dead; keeping them only grows the map
-      // for the life of the tab. The probe still holds its own bindings, so
-      // askProbe() below repopulates whatever is still on screen.
-      blobAssets.clear();
-      askProbe();
-      try {
-        chrome.runtime.sendMessage({ t: 'ODM_MEDIA_SPA_NAV' },
-          () => chrome.runtime.lastError);
-      } catch (e) { /* extension context invalidated */ }
+  // sticky players...). Pause polling completely while the tab is hidden or
+  // the panel is disabled so background tabs spend zero CPU.
+  function startTick() {
+    if (repositionTimer) return;
+    repositionTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (visible) reposition();
+      else if (captureEnabled && pageHasShadow) scanShadowVideos(false);
+      checkSpaNav();
+    }, 500);
+  }
+  function stopTick() {
+    if (repositionTimer) { clearInterval(repositionTimer); repositionTimer = 0; }
+  }
+  if (!document.hidden) startTick();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopTick();
+    } else {
+      startTick();
+      checkSpaNav();
+      if (visible) reposition();
+      else if (captureEnabled && pageHasShadow) scanShadowVideos(false);
     }
-  }, 500);
+  });
 
   // Background pushes "new stream found" -> refresh an open panel.
   try {
     chrome.runtime.onMessage.addListener(msg => {
       if (msg && msg.t === 'ODM_MEDIA_REFRESH' && visible) {
-        queryMedia().then(items => { if (visible) render(items); });
+        refreshPanelMedia();
       }
     });
   } catch (e) { /* extension context invalidated */ }
