@@ -721,6 +721,53 @@ async function testContentModalVideoHitTest() {
         ctx.videoAtPoint(700, 400) === modalVideo);
 }
 
+async function testExtensionAutoReloadOnNewerVersion() {
+  console.log('background.js: auto-reloads unpacked extension once when ODM ships a newer version');
+  let reloadCount = 0;
+  let extVersionOnDisk = '0.4.2';
+  const env = makeBackgroundEnv({
+    localStore: { odmToken: 'tok-1' },
+    fetch: async (url) => {
+      if (url.endsWith('/ping')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            app: 'odm',
+            version: '0.4.2',
+            extensionVersion: extVersionOnDisk,
+            token: 'tok-1'
+          })
+        };
+      }
+      return { ok: false, status: 404 };
+    }
+  });
+  env.chrome.runtime.getManifest = () => ({ version: '0.4.1' });
+  env.chrome.runtime.reload = () => { reloadCount++; };
+
+  await sleep(25); // let initial stateReady.then(ping) settle
+  check('newer extensionVersion from /ping triggers chrome.runtime.reload() once',
+        reloadCount === 1, 'reloadCount=' + reloadCount);
+
+  // Subsequent ping with the same newer version must NOT loop if the user
+  // loaded the extension from a different directory.
+  await env.ctx.ping();
+  check('second ping for the same extensionVersion does not reload-loop',
+        reloadCount === 1, 'reloadCount=' + reloadCount);
+
+  // Equal or older version never reloads.
+  extVersionOnDisk = '0.4.1';
+  await env.ctx.ping();
+  check('equal extensionVersion does not trigger reload', reloadCount === 1);
+
+  // A subsequent newer version (0.4.3) reloads once again.
+  extVersionOnDisk = '0.4.3';
+  await env.ctx.ping();
+  check('next newer extensionVersion triggers one reload again',
+        reloadCount === 2, 'reloadCount=' + reloadCount);
+}
+
 (async () => {
   await testColdStartDownloadAndErase();
   await testWakeupMenusAndAlarm();
@@ -731,6 +778,7 @@ async function testContentModalVideoHitTest() {
   await testMseProbe();
   await testContentIdleAndPopupPrune();
   await testContentModalVideoHitTest();
+  await testExtensionAutoReloadOnNewerVersion();
 
   console.log(`\n${failures ? 'FAILED' : 'ALL CHECKS PASSED'} (${failures} failing checks)`);
   process.exit(failures ? 1 : 0);

@@ -17,6 +17,10 @@ let pendingStarts = [];
 let pendingPurge = [];
 // Throttle localStorage writes during high-frequency progress ticks.
 let lastSaveTs = 0;
+// In-app update state.
+let updateAvailableVersion = '';
+let updateAutoInstall = false;
+let updateInstalling = false;
 
 // DOM Elements
 const el = {
@@ -962,12 +966,31 @@ function setupEventListeners() {
   
   el.tbOptions.addEventListener('click', openOptionsModal);
 
-  // The pill only ever opens the releases page — the URL lives on the native
-  // side, so there is nothing to pass and nothing here to get wrong.
+  // Clicking the update pill downloads, verifies, and installs the release
+  // in-app, pausing any running downloads cleanly before restarting.
   if (el.updatePill) {
-    el.updatePill.addEventListener('click', () => {
-      if (typeof OpenReleasesPage === 'function') OpenReleasesPage();
-      else showStatusToast('Releases page bridge is not available.');
+    el.updatePill.addEventListener('click', async () => {
+      if (updateInstalling) return;
+      if (updateAutoInstall && typeof InstallUpdate === 'function') {
+        const busy = downloads.some(d => d.status === 'Downloading' || d.status === 'Queued');
+        if (busy) {
+          const ok = await uiConfirmDanger(
+            'Install Update',
+            'Update ODM to v' + updateAvailableVersion + '? Active downloads will be paused and ODM will restart automatically.',
+            'Update & Restart'
+          );
+          if (!ok) return;
+        }
+        updateInstalling = true;
+        el.updatePill.classList.add('is-updating');
+        el.updatePill.disabled = true;
+        el.updatePillText.textContent = 'Starting update…';
+        InstallUpdate();
+      } else if (typeof OpenReleasesPage === 'function') {
+        OpenReleasesPage();
+      } else {
+        showStatusToast('Update bridge is not available.');
+      }
     });
   }
 
@@ -2716,15 +2739,48 @@ window.UI = {
     }
   },
 
-  // 4d. A newer release exists. Nothing is downloaded or installed here: the
-  // pill is a link, and pressing it hands the user to the releases page in
-  // their browser. Called at most once per launch, but tolerates a repeat —
-  // the native side may deliver the same answer from two places depending on
-  // whether the check beat the page being ready.
-  onUpdateAvailable(version) {
+  // 4d. A newer release exists. Clicking the pill triggers an in-app download,
+  // SHA-256 verification, and restart (falling back to the releases page if no
+  // direct package asset is available). Tolerates being called twice.
+  onUpdateAvailable(version, canAutoInstall) {
     if (!version || !el.updatePill) return;
-    el.updatePillText.textContent = 'Update to v' + version;
+    updateAvailableVersion = version;
+    updateAutoInstall = canAutoInstall !== false;
+    if (!updateInstalling) {
+      el.updatePillText.textContent = 'Update to v' + version;
+      el.updatePill.title = updateAutoInstall
+        ? 'Download and install ODM v' + version
+        : 'Open the releases page for v' + version;
+    }
     el.updatePill.style.display = 'flex';
+  },
+
+  onUpdateProgress(stage, percent, message) {
+    if (!el.updatePill) return;
+    if (stage === 'error') {
+      updateInstalling = false;
+      el.updatePill.classList.remove('is-updating');
+      el.updatePill.disabled = false;
+      el.updatePillText.textContent = updateAvailableVersion
+        ? 'Update to v' + updateAvailableVersion
+        : 'Retry update';
+      showStatusToast(message || 'Update failed.');
+      return;
+    }
+    updateInstalling = true;
+    el.updatePill.classList.add('is-updating');
+    el.updatePill.disabled = true;
+    if (stage === 'downloading') {
+      el.updatePillText.textContent = (percent >= 0)
+        ? 'Updating… ' + percent + '%'
+        : 'Downloading…';
+    } else if (stage === 'verifying') {
+      el.updatePillText.textContent = 'Verifying…';
+    } else if (stage === 'extracting') {
+      el.updatePillText.textContent = 'Preparing…';
+    } else if (stage === 'restarting') {
+      el.updatePillText.textContent = 'Restarting…';
+    }
   },
 
   // 5. External Download — the browser extension captured a download and the

@@ -994,20 +994,19 @@ ODMApp::ODMApp() {
     // and silent either way — nothing here depends on it succeeding.
     ytdlp::SelfUpdateAsync();
 
-    // Same idea for ODM itself, except nothing is installed: the app cannot
-    // replace its own running executable, and the extension beside it is
-    // loaded unpacked, so Chrome would keep the old one until it is reloaded
-    // by hand. Half-updating someone is worse than telling them. Once a day,
-    // and quiet unless there is genuinely something newer.
+    // Check GitHub releases once a day off-thread; when a newer version is
+    // available the top bar offers a one-click in-app update (falling back to
+    // the releases page when no Windows package asset is attached).
     updates::CheckAsync(
-        [mail = mail_, slot = update_slot_](const std::string& version) {
+        [mail = mail_, slot = update_slot_](const updates::ReleaseInfo& info) {
             {
                 std::lock_guard<std::mutex> lk(slot->mtx);
-                slot->version = version;
+                slot->info = info;
             }
             std::ostringstream js;
             js << "if (window.UI && UI.onUpdateAvailable) UI.onUpdateAvailable('"
-               << EscapeJS(version) << "');";
+               << EscapeJS(info.version) << "', "
+               << (!info.download_url.empty() ? "true" : "false") << ");";
             mail->PostJS(js.str());   // no-op in the page if it isn't up yet
         });
 
@@ -1018,6 +1017,7 @@ ODMApp::ODMApp() {
 #if defined(_WIN32)
     hwnd_ = window_->native_handle();
 #endif
+    bridge_.SetExtensionVersion(updates::ReadBundledExtensionVersion());
     bridge_.Start(47923, [this](const BridgePayload& p) {
         OnExternalDownload(p);
     });
@@ -1227,6 +1227,8 @@ void ODMApp::OnDOMReady(ultralight::View* caller,
         BindJSCallback(&ODMApp::JS_VerifyChecksum);
     global["OpenReleasesPage"] =
         BindJSCallbackWithRetval(&ODMApp::JS_OpenReleasesPage);
+    global["InstallUpdate"] =
+        BindJSCallbackWithRetval(&ODMApp::JS_InstallUpdate);
 
     // The UI script has already run; ask it to refresh the disk widget now
     // that the native bridge is available.
@@ -1234,15 +1236,16 @@ void ODMApp::OnDOMReady(ultralight::View* caller,
 
     // An update check that finished before the page did has its answer waiting
     // here.
-    std::string pending;
+    updates::ReleaseInfo pending;
     {
         std::lock_guard<std::mutex> lk(update_slot_->mtx);
-        pending = update_slot_->version;
+        pending = update_slot_->info;
     }
-    if (!pending.empty()) {
+    if (!pending.version.empty()) {
         std::ostringstream js;
         js << "if (window.UI && UI.onUpdateAvailable) UI.onUpdateAvailable('"
-           << EscapeJS(pending) << "');";
+           << EscapeJS(pending.version) << "', "
+           << (!pending.download_url.empty() ? "true" : "false") << ");";
         PostJS(js.str());
     }
 }
@@ -1888,6 +1891,39 @@ ODMApp::JS_OpenReleasesPage(const ultralight::JSObject&,
         return ultralight::JSValue(false);
     }
 #endif
+    return ultralight::JSValue(true);
+}
+
+ultralight::JSValue
+ODMApp::JS_InstallUpdate(const ultralight::JSObject& thisObj,
+                         const ultralight::JSArgs& args) {
+    updates::ReleaseInfo info;
+    {
+        std::lock_guard<std::mutex> lk(update_slot_->mtx);
+        info = update_slot_->info;
+    }
+    if (info.version.empty() || info.download_url.empty()) {
+        return JS_OpenReleasesPage(thisObj, args);
+    }
+
+    auto mail = mail_;
+    updates::InstallAsync(
+        std::move(info),
+        [mail](const updates::InstallProgress& p) {
+            std::ostringstream js;
+            js << "if (window.UI && UI.onUpdateProgress) UI.onUpdateProgress('"
+               << EscapeJS(p.stage) << "', " << p.percent << ", '"
+               << EscapeJS(p.message) << "');";
+            mail->PostJS(js.str());
+        },
+        [this, mail]() {
+            mail->PostTask([this]() {
+#if defined(_WIN32)
+                g_real_quit = true;
+#endif
+                OnClose(window_.get());
+            });
+        });
     return ultralight::JSValue(true);
 }
 

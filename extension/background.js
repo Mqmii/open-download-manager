@@ -107,6 +107,24 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.odmToken)       token = changes.odmToken.newValue;
 });
 
+function isNewerVersion(candidate, current) {
+  const parse = v => {
+    const s = String(v || '').replace(/^v/i, '').trim();
+    if (!/^\d+(?:\.\d+)*$/.test(s)) return null;
+    return s.split('.').map(n => parseInt(n, 10));
+  };
+  const a = parse(candidate);
+  const b = parse(current);
+  if (!a || !b) return false;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const x = i < a.length ? a[i] : 0;
+    const y = i < b.length ? b[i] : 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Ping / token handshake
 // ---------------------------------------------------------------------------
@@ -120,6 +138,21 @@ async function ping() {
       await chrome.storage.local.set({ odmToken: token });
     }
     connected = true;
+    // After an in-app ODM update, the bundled extension/ folder on disk is
+    // already replaced. If Chrome is still running an older unpacked copy,
+    // reload once so Chrome picks up the updated scripts automatically.
+    // Guarded by lastAutoReloadForVersion so an extension loaded from a
+    // different folder never enters a reload loop.
+    if (j && j.extensionVersion && typeof chrome.runtime.getManifest === 'function') {
+      const myVer = (chrome.runtime.getManifest() || {}).version || '';
+      if (isNewerVersion(j.extensionVersion, myVer)) {
+        const stored = await chrome.storage.local.get({ lastAutoReloadForVersion: '' });
+        if (stored.lastAutoReloadForVersion !== j.extensionVersion) {
+          await chrome.storage.local.set({ lastAutoReloadForVersion: j.extensionVersion });
+          if (typeof chrome.runtime.reload === 'function') chrome.runtime.reload();
+        }
+      }
+    }
   } catch (e) {
     connected = false;
   }

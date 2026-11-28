@@ -19,6 +19,7 @@
 #include "Downloader.h"
 #include "DashDownloader.h"
 #include "HlsDownloader.h"
+#include "UpdateCheck.h"
 #include "YtDlpDownloader.h"
 
 namespace odm {
@@ -91,6 +92,10 @@ private:
     // something else.
     ultralight::JSValue JS_OpenReleasesPage(const ultralight::JSObject& thisObj,
                                             const ultralight::JSArgs& args);
+    // Download, verify, stage, and apply the latest release in-app, then quit
+    // cleanly so the detached helper can swap files and relaunch ODM.
+    ultralight::JSValue JS_InstallUpdate(const ultralight::JSObject& thisObj,
+                                         const ultralight::JSArgs& args);
     ultralight::JSValue JS_DeleteFile(const ultralight::JSObject& thisObj,
                                       const ultralight::JSArgs& args);
     // Remove the partial file of an unfinished download together with every
@@ -249,8 +254,8 @@ private:
     // holding `this` would then write into a destroyed app — the same reason
     // the mailbox is a shared_ptr.
     struct UpdateSlot {
-        std::mutex  mtx;
-        std::string version;
+        std::mutex           mtx;
+        updates::ReleaseInfo info;
     };
     std::shared_ptr<UpdateSlot> update_slot_ = std::make_shared<UpdateSlot>();
 };

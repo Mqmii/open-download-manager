@@ -657,6 +657,8 @@ void BridgeServer::HandleClient(uintptr_t client) {
     // DIFFERENT extension gets the version and nothing else.
     if (req.method == "GET" && (req.path == "/ping" || req.path == "/")) {
         std::string body = "{\"app\":\"odm\",\"version\":\"" ODM_VERSION "\"";
+        if (!ext_version_.empty())
+            body += ",\"extensionVersion\":\"" + ext_version_ + "\"";
         if (origin.empty() || ext_origin)
             body += ",\"token\":\"" + token_ + "\"";
         body += "}";

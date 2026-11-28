@@ -258,6 +258,24 @@ body.hide-disk .disk-widget {
   color: var(--on-accent);
 }
 
+.update-pill.is-updating {
+  cursor: progress;
+  opacity: 0.9;
+}
+
+.update-pill.is-updating:hover {
+  background-color: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+@keyframes odm-spin {
+  to { transform: rotate(360deg); }
+}
+
+.update-pill.is-updating .update-pill-icon {
+  animation: odm-spin 1s linear infinite;
+}
+
 .update-pill-icon {
   width: 15px;
   height: 15px;

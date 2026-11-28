@@ -121,6 +121,11 @@ public:
     bool IsRunning() const { return running_.load(); }
     const std::string& Token() const { return token_; }
 
+    /// Version of the bundled extension on disk (read from extension/manifest.json)
+    /// advertised on /ping so an older unpacked extension can reload itself after
+    /// an in-app update.
+    void SetExtensionVersion(std::string ver) { ext_version_ = std::move(ver); }
+
 private:
     void ListenLoop();
     void HandleClient(uintptr_t client);
@@ -138,6 +143,7 @@ private:
     std::vector<std::unique_ptr<ClientSlot>> client_slots_;
     AddCallback cb_;
     std::string token_;
+    std::string ext_version_;
     uint16_t    port_ = 0;      // the bound port, checked against Host
     bool        wsa_started_ = false;
 };

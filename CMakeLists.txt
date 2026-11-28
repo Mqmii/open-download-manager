@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.15.0)
 
 project(ODM
         LANGUAGES C CXX
-        VERSION 0.4.1)
+        VERSION 0.4.2)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -272,10 +272,11 @@ if(ODM_BUILD_TESTS)
     add_test(NAME header_injection COMMAND header_injection_test)
 
     # Asserts the update check only speaks up for a genuinely newer release,
-    # and survives whatever GitHub answers. No network access.
+    # validates asset URLs/digests, and extracts/verifies update archives.
     add_executable(update_check_test
         tools/update_check_test.cpp
         src/UpdateCheck.cpp
+        src/Checksum.cpp
         src/BridgeServer.cpp
         src/YtDlp.cpp)
     target_include_directories(update_check_test PRIVATE src)
@@ -283,7 +284,7 @@ if(ODM_BUILD_TESTS)
         ODM_VERSION="${PROJECT_VERSION}")
     target_link_libraries(update_check_test PRIVATE CURL::libcurl)
     if(WIN32)
-        target_link_libraries(update_check_test PRIVATE ws2_32)
+        target_link_libraries(update_check_test PRIVATE ws2_32 bcrypt)
     endif()
     add_test(NAME update_check COMMAND update_check_test)
 
