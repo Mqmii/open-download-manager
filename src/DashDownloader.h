@@ -106,11 +106,6 @@ private:
     std::atomic<bool> cancelled_{false};
     std::thread       thread_;
 
-    // Set by the inner Downloader's completion callback, read by FetchTrack.
-    std::mutex        result_mtx_;
-    DownloadResult    last_result_;
-    std::atomic<bool> track_done_{false};
-
     int                   part_count_ = 8;
     std::atomic<uint64_t> speed_limit_{0};
 };

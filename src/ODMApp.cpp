@@ -256,6 +256,9 @@ static HICON LoadAppIconAtSize(int px) {
         hMod, MAKEINTRESOURCEW(1), IMAGE_ICON, px, px, LR_DEFAULTCOLOR));
 }
 
+static HICON   g_icon_small   = nullptr;
+static HICON   g_icon_big     = nullptr;
+
 static void ApplyWindowIconsForDpi(HWND hwnd, UINT dpi) {
     if (!hwnd) return;
     if (!dpi) {
@@ -272,10 +275,14 @@ static void ApplyWindowIconsForDpi(HWND hwnd, UINT dpi) {
     if (hIconSmall) {
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSmall));
         SetClassLongPtrW(hwnd, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(hIconSmall));
+        if (g_icon_small && g_icon_small != hIconSmall) DestroyIcon(g_icon_small);
+        g_icon_small = hIconSmall;
     }
     if (hIconBig) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIconBig));
         SetClassLongPtrW(hwnd, GCLP_HICON, reinterpret_cast<LONG_PTR>(hIconBig));
+        if (g_icon_big && g_icon_big != hIconBig) DestroyIcon(g_icon_big);
+        g_icon_big = hIconBig;
     }
 }
 
@@ -296,7 +303,8 @@ static void AddTrayIcon(HWND owner) {
     int trayPx = GetSystemMetricsForDpi(SM_CXSMICON, trayDpi);
     if (trayPx <= 0) trayPx = GetSystemMetrics(SM_CXSMICON);
 
-    HICON icon = LoadAppIconAtSize(trayPx);
+    HICON owned_icon = LoadAppIconAtSize(trayPx);
+    HICON icon = owned_icon;
     if (!icon) {
         DWORD_PTR iconRes = 0;
         if (SendMessageTimeoutW(g_main_hwnd, WM_GETICON, ICON_SMALL, 0,
@@ -322,6 +330,7 @@ static void AddTrayIcon(HWND owner) {
         nid.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &nid);
     }
+    if (owned_icon) DestroyIcon(owned_icon);
 }
 
 static void RemoveTrayIcon(HWND owner) {
@@ -1133,27 +1142,40 @@ void ODMApp::OnUpdate() {
         local.swap(mail_->js);
     }
     if (!overlay_ || !overlay_->view() || local.empty()) return;
-    // Coalesce consecutive UI.onProgress calls only when they belong to the
-    // SAME download id: with simultaneous jobs, dropping a progress call just
-    // because the next item is also UI.onProgress would starve one job's row
-    // whenever another job ticks right after it.
+    // Coalesce UI.onProgress calls per download id across each contiguous run
+    // of progress ticks so interleaved updates from simultaneous downloads do
+    // not defeat deduplication, while preserving strict order around events
+    // like UI.onComplete / UI.onPath.
     auto progress_key = [](const std::string& s) -> std::string {
         if (s.rfind("UI.onProgress('", 0) != 0) return {};
         const size_t comma = s.find("',");
         return comma == std::string::npos ? std::string() : s.substr(0, comma + 2);
     };
-    std::string batch;
+    std::vector<std::string> items;
+    items.reserve(local.size());
     while (!local.empty()) {
-        std::string cur = std::move(local.front());
+        items.push_back(std::move(local.front()));
         local.pop();
-        if (!local.empty()) {
-            const std::string key = progress_key(cur);
-            if (!key.empty() && key == progress_key(local.front())) {
-                continue;
-            }
+    }
+    std::vector<bool> keep(items.size(), true);
+    for (size_t i = 0; i < items.size(); ) {
+        if (progress_key(items[i]).empty()) { ++i; continue; }
+        size_t j = i;
+        while (j < items.size() && !progress_key(items[j]).empty()) ++j;
+        std::map<std::string, size_t> last_idx;
+        for (size_t k = i; k < j; ++k) {
+            const std::string key = progress_key(items[k]);
+            auto it = last_idx.find(key);
+            if (it != last_idx.end()) keep[it->second] = false;
+            last_idx[key] = k;
         }
+        i = j;
+    }
+    std::string batch;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!keep[i]) continue;
         if (!batch.empty()) batch += '\n';
-        batch += cur;
+        batch += items[i];
     }
     if (!batch.empty()) {
         overlay_->view()->EvaluateScript(ultralight::String(batch.c_str()));
@@ -1373,7 +1395,7 @@ void ODMApp::BeginDownload(std::shared_ptr<JobSlot> slot,
             PostJS("UI.onStatus('Could not resolve the OS Downloads folder.');");
             return;
         }
-        out_path = (fs::path(dl_folder) / "DownloadManager" / derived_name).string();
+        out_path = (fs::u8path(dl_folder) / "DownloadManager" / fs::u8path(derived_name)).u8string();
     } else {
         // Directory intent must NOT depend on the disk state alone: a
         // deleted custom folder (Options) previously failed is_directory()
@@ -1382,12 +1404,12 @@ void ODMApp::BeginDownload(std::shared_ptr<JobSlot> slot,
         // marks folder paths with a trailing separator, so treat "existing
         // directory OR trailing separator" as a folder and recreate it.
         const char back = out_path.back();
-        if (fs::is_directory(out_path, ec) || back == '\\' || back == '/')
-            out_path = (fs::path(out_path) / derived_name).string();
+        if (fs::is_directory(fs::u8path(out_path), ec) || back == '\\' || back == '/')
+            out_path = (fs::u8path(out_path) / fs::u8path(derived_name)).u8string();
     }
     // Ensure the destination directory exists so CreateFile can't fail with
     // "Cannot open output file" for a not-yet-created parent folder.
-    fs::create_directories(fs::path(out_path).parent_path(), ec);
+    fs::create_directories(fs::u8path(out_path).parent_path(), ec);
 
     // Never silently overwrite a finished file OR another active job's target
     // with the same name: fresh jobs get "name (1).ext"; resume sidecars keep
@@ -1409,13 +1431,13 @@ void ODMApp::BeginDownload(std::shared_ptr<JobSlot> slot,
 
         out_path = UniquifyPath(out_path);
         if (taken_by_other(out_path)) {
-            const fs::path p(out_path);
-            const std::string stem = p.stem().string();
-            const std::string ext  = p.extension().string();
+            const fs::path p = fs::u8path(out_path);
+            const std::string stem = p.stem().u8string();
+            const std::string ext  = p.extension().u8string();
             const fs::path    dir  = p.parent_path();
             for (int i = 1; i < 1000; ++i) {
                 std::string cand = UniquifyPath(
-                    (dir / (stem + " (" + std::to_string(i) + ")" + ext)).string());
+                    (dir / fs::u8path(stem + " (" + std::to_string(i) + ")" + ext)).u8string());
                 if (!taken_by_other(cand)) {
                     out_path = std::move(cand);
                     break;
@@ -1561,7 +1583,8 @@ void ODMApp::StartYouTubeDownload(std::shared_ptr<JobSlot> slot,
                 js << "if (window.UI && UI.onComplete) UI.onComplete('"
                    << EscapeJS(id) << "', 'stopped', '', '');";
                 PostJS(js.str());
-                jobs_.erase(id);
+                auto it = jobs_.find(id);
+                if (it != jobs_.end() && it->second == s) jobs_.erase(it);
                 return;
             }
             // The page title is the only sensible file name here; the URL
@@ -1591,7 +1614,8 @@ void ODMApp::StartYouTubeDownload(std::shared_ptr<JobSlot> slot,
                                    ? "Could not read this video."
                                    : info.error) << "');";
                 PostJS(js.str());
-                jobs_.erase(id);
+                auto it = jobs_.find(id);
+                if (it != jobs_.end() && it->second == s) jobs_.erase(it);
                 return;
             }
             if (!ok || info.video_url.empty()) {
@@ -1719,13 +1743,17 @@ ODMApp::JS_PickFolder(const ultralight::JSObject&,
 
 ultralight::JSValue
 ODMApp::JS_GetDiskSpace(const ultralight::JSObject&,
-                        const ultralight::JSArgs&) {
-    // Get the download folder path.
-    std::string dl_folder = GetDownloadsFolder();
-    if (dl_folder.empty()) dl_folder = (fs::current_path() / "downloads").string();
+                        const ultralight::JSArgs& args) {
+    // Honor the user's configured download folder when supplied, else fall back
+    // to the OS Downloads folder.
+    std::string dl_folder;
+    if (args.size() >= 1 && args[0].IsString())
+        dl_folder = ToStdStr(args[0].ToString());
+    if (dl_folder.empty()) dl_folder = GetDownloadsFolder();
+    if (dl_folder.empty()) dl_folder = (fs::current_path() / "downloads").u8string();
 
     // Get the drive root from the path (e.g. "C:\").
-    fs::path root = fs::path(dl_folder).root_path();
+    fs::path root = fs::u8path(dl_folder).root_path();
     if (root.empty()) root = "C:\\";
 
     std::error_code ec;
@@ -1737,7 +1765,7 @@ ODMApp::JS_GetDiskSpace(const ultralight::JSObject&,
     double usedPct = total > 0 ? ((total - free) / total) * 100.0 : 0;
     int pctInt = static_cast<int>(usedPct + 0.5);
 
-    std::string driveStr = root.string();
+    std::string driveStr = root.u8string();
     // Strip trailing backslash for display.
     if (!driveStr.empty() && driveStr.back() == '\\') driveStr.pop_back();
 
@@ -1763,7 +1791,7 @@ ODMApp::JS_OpenFile(const ultralight::JSObject&,
     }
 
     std::error_code ec;
-    if (!fs::exists(file_path, ec)) {
+    if (!fs::exists(fs::u8path(file_path), ec)) {
         PostJS("UI.onStatus('File does not exist.');");
         return ultralight::JSValue(false);
     }
@@ -1801,7 +1829,7 @@ ODMApp::JS_OpenWith(const ultralight::JSObject&,
     }
 
     std::error_code ec;
-    if (!fs::exists(file_path, ec)) {
+    if (!fs::exists(fs::u8path(file_path), ec)) {
         PostJS("UI.onStatus('File does not exist.');");
         return ultralight::JSValue(false);
     }
@@ -1875,7 +1903,7 @@ ODMApp::JS_OpenFolder(const ultralight::JSObject&,
     }
 
     std::error_code ec;
-    fs::path p = file_path;
+    fs::path p = fs::u8path(file_path);
     if (!fs::exists(p, ec)) {
         PostJS("UI.onStatus('File does not exist.');");
         return ultralight::JSValue(false);
@@ -1945,7 +1973,7 @@ ODMApp::JS_OpenDownloadsFolder(const ultralight::JSObject&,
 
     // 1. Honor the user's configured folder when it is an existing directory.
     if (!preferred.empty()) {
-        fs::path p(preferred);
+        fs::path p = fs::u8path(preferred);
         if (fs::exists(p, ec) && fs::is_directory(p, ec)) {
             if (open_in_explorer(preferred))
                 return make_result(true, "", preferred);
@@ -1962,12 +1990,12 @@ ODMApp::JS_OpenDownloadsFolder(const ultralight::JSObject&,
     if (dl_folder.empty())
         return make_result(false, "no_downloads_folder", "");
 
-    fs::path dm = fs::path(dl_folder) / "DownloadManager";
+    fs::path dm = fs::u8path(dl_folder) / "DownloadManager";
     fs::create_directories(dm, ec);
     if (ec || !fs::is_directory(dm, ec))
         return make_result(false, "not_found", "");
 
-    std::string s = dm.string();
+    std::string s = dm.u8string();
     if (open_in_explorer(s))
         return make_result(true, "", s);
 
@@ -1983,7 +2011,8 @@ namespace {
 // true once the path is gone — including when it was never there.
 bool DeletePath(const std::string& file_path) {
     std::error_code ec;
-    if (!fs::exists(file_path, ec)) return true;
+    const fs::path fpath = fs::u8path(file_path);
+    if (!fs::exists(fpath, ec)) return true;
 
 #if defined(_WIN32)
     // Send to Recycle Bin via SHFileOperationW (double-null-terminated string,
@@ -2002,7 +2031,7 @@ bool DeletePath(const std::string& file_path) {
     // — fall through to permanent delete as a last resort.
 #endif
 
-    return fs::remove(file_path, ec);
+    return fs::remove_all(fpath, ec) > 0;
 }
 
 // What an unfinished download leaves beside its output file. The engines in
@@ -2015,20 +2044,26 @@ bool DeletePath(const std::string& file_path) {
 // the track to Downloader, which writes "<track>.odmprog". Miss one of those
 // and a cancelled stream leaves a folder of segments behind.
 const char* const kPartialSuffixes[] = {
-    ".odmprog",       // multi-segment resume sidecar (chunk bitmap)
-    ".hlsmeta",       // HLS playlist metadata
-    ".hlsparts",      // HLS segment progress
-    ".vtrk",          // separate video track, pre-mux
-    ".vtrk.hlsmeta",  // playlist metadata for that video track
-    ".vtrk.hlsparts", // its segment directory
-    ".vtrk.odmprog",  // its resume sidecar (DASH tracks go through Downloader)
-    ".vtrk.id",       // which playlist that track came from
-    ".atrk",          // separate audio track, pre-mux
-    ".atrk.hlsmeta",  // and the same four for the audio track
+    ".odmprog",          // multi-segment resume sidecar (chunk bitmap)
+    ".odmprog.tmp",      // atomic-save staging file
+    ".hlsmeta",          // HLS playlist metadata
+    ".hlsmeta.tmp",      // atomic-save staging file
+    ".hlsparts",         // HLS segment progress
+    ".vtrk",             // separate video track, pre-mux
+    ".vtrk.hlsmeta",     // playlist metadata for that video track
+    ".vtrk.hlsmeta.tmp",
+    ".vtrk.hlsparts",    // its segment directory
+    ".vtrk.odmprog",     // its resume sidecar (DASH tracks go through Downloader)
+    ".vtrk.odmprog.tmp",
+    ".vtrk.id",          // which playlist that track came from
+    ".atrk",             // separate audio track, pre-mux
+    ".atrk.hlsmeta",     // and the same for the audio track
+    ".atrk.hlsmeta.tmp",
     ".atrk.hlsparts",
     ".atrk.odmprog",
+    ".atrk.odmprog.tmp",
     ".atrk.id",
-    ".ytdlp"          // yt-dlp fallback: which format its partial was fetched with
+    ".ytdlp"             // yt-dlp fallback: which format its partial was fetched with
 };
 
 } // namespace
@@ -2089,7 +2124,7 @@ void ODMApp::JS_RequestMediaInfo(const ultralight::JSObject&,
         std::string info_utf8;
 #if defined(_WIN32)
         std::error_code ec;
-        if (!path.empty() && fs::exists(path, ec)) {
+        if (!path.empty() && fs::exists(fs::u8path(path), ec)) {
             MediaInfoDLL::MediaInfo mi;
             // Standard field set (the MediaInfo GUI default), text output.
             mi.Option(L"Complete", L"0");
@@ -2367,8 +2402,19 @@ void ODMApp::JS_VerifyChecksum(const ultralight::JSObject&,
 
     std::thread([mail = mail_, file_path, expected, req_id] {
         const checksum::Result r = checksum::VerifyFile(file_path, expected);
+        // Derive the discrete status string expected by UI.onChecksum and
+        // renderPropChecksum ("match" | "mismatch" | "computed" |
+        // "invalid_expected" | "io_error").
+        const char* status = "io_error";
+        if (r.ok) {
+            if (r.expected_hex.empty()) status = "computed";
+            else                        status = r.matched ? "match" : "mismatch";
+        } else if (r.algo == checksum::Algorithm::None) {
+            status = "invalid_expected";
+        }
         std::ostringstream json;
         json << "{\"ok\":" << (r.ok ? "true" : "false")
+             << ",\"status\":\"" << status << "\""
              << ",\"algo\":\"" << JsonEsc(checksum::AlgorithmName(r.algo)) << "\""
              << ",\"actual\":\"" << JsonEsc(r.actual_hex) << "\""
              << ",\"expected\":\"" << JsonEsc(r.expected_hex) << "\""

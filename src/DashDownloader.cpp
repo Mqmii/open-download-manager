@@ -3,10 +3,21 @@
 #include <filesystem>
 
 #include "Muxer.h"
+#include "TrackId.h"
 
 namespace odm {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+uint64_t HashKey(const std::string& s) {   // FNV-1a 64
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+
+}  // namespace
 
 DashDownloader::DashDownloader() = default;
 
@@ -129,6 +140,12 @@ void DashDownloader::Run(std::string video_url, std::string audio_url,
     if (!have_audio) {
         std::string err;
         if (FetchTrack(video_url, output_path, id, ctx, 0, 0, vkey, &err)) {
+            std::error_code ec;
+            const auto out_size = fs::file_size(fs::u8path(output_path), ec);
+            if (!ec) {
+                res.total_bytes = static_cast<double>(out_size);
+                res.downloaded_bytes = res.total_bytes;
+            }
             res.status = DownloadStatus::Completed;
         } else {
             res.error_message = err;
@@ -141,23 +158,35 @@ void DashDownloader::Run(std::string video_url, std::string audio_url,
     // evidence next to the output pins the path across runs.
     const std::string vpath = output_path + ".vtrk";
     const std::string apath = output_path + ".atrk";
+    const fs::path vfs = fs::u8path(vpath);
+    const fs::path afs = fs::u8path(apath);
+    const uint64_t vid = HashKey(vkey.empty() ? video_url : vkey);
+    const uint64_t aid = HashKey(akey.empty() ? audio_url : akey);
 
     do {
         std::string err;
-        if (!FetchTrack(video_url, vpath, id, ctx, 0, 0, vkey, &err)) {
-            res.error_message = "Video track download failed: " + err;
-            break;
+        // Skip re-downloading the video track when an earlier run already
+        // finished it before being paused or failing during the audio track.
+        if (!TrackDone(vfs, vid)) {
+            if (!FetchTrack(video_url, vpath, id, ctx, 0, 0, vkey, &err)) {
+                res.error_message = "Video track download failed: " + err;
+                break;
+            }
+            WriteTrackId(vfs, vid);
         }
         if (cancelled_.load()) break;
 
         double vbytes = 0;
         std::error_code ec;
-        const auto vsize = fs::file_size(fs::u8path(vpath), ec);
+        const auto vsize = fs::file_size(vfs, ec);
         if (!ec) vbytes = static_cast<double>(vsize);
 
-        if (!FetchTrack(audio_url, apath, id, ctx, vbytes, vbytes, akey, &err)) {
-            res.error_message = "Audio track download failed: " + err;
-            break;
+        if (!TrackDone(afs, aid)) {
+            if (!FetchTrack(audio_url, apath, id, ctx, vbytes, vbytes, akey, &err)) {
+                res.error_message = "Audio track download failed: " + err;
+                break;
+            }
+            WriteTrackId(afs, aid);
         }
         if (cancelled_.load()) break;
 
@@ -165,12 +194,15 @@ void DashDownloader::Run(std::string video_url, std::string audio_url,
         // this is a container rewrite, not a transcode.
         std::string mux_err;
         if (!MuxAvTracks(vpath, apath, output_path, &mux_err)) {
+            fs::remove(fs::u8path(output_path), ec);   // never leave a broken output
             res.error_message = "Failed to mux audio and video: " + mux_err;
             break;
         }
 
-        fs::remove(fs::u8path(vpath), ec);
-        fs::remove(fs::u8path(apath), ec);
+        fs::remove(vfs, ec);
+        fs::remove(afs, ec);
+        fs::remove(TrackIdPath(vfs), ec);
+        fs::remove(TrackIdPath(afs), ec);
 
         const auto out_size = fs::file_size(fs::u8path(output_path), ec);
         if (!ec) {

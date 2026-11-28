@@ -11,6 +11,8 @@
   #define WIN32_LEAN_AND_MEAN
   #define NOMINMAX
   #include <windows.h>
+  #undef min
+  #undef max
 #endif
 
 namespace odm {
@@ -19,25 +21,25 @@ namespace fs = std::filesystem;
 
 std::string UniquifyPath(const std::string& path) {
     std::error_code ec;
-    if (!fs::exists(path, ec)) return path;
+    const fs::path p = fs::u8path(path);
+    if (!fs::exists(p, ec)) return path;
     // Resume evidence beside the file: this is a CONTINUATION, keep the path
     // (renaming to "(1)" would abandon the partial data and restart fresh).
-    if (fs::exists(path + ".odmprog", ec)  ||
-        fs::exists(path + ".hlsmeta", ec)  ||
-        fs::exists(path + ".hlsparts", ec) ||
-        fs::exists(path + ".vtrk", ec)     ||
-        fs::exists(path + ".vtrk.hlsmeta", ec) ||
+    if (fs::exists(fs::u8path(path + ".odmprog"), ec)       ||
+        fs::exists(fs::u8path(path + ".hlsmeta"), ec)       ||
+        fs::exists(fs::u8path(path + ".hlsparts"), ec)      ||
+        fs::exists(fs::u8path(path + ".vtrk"), ec)          ||
+        fs::exists(fs::u8path(path + ".vtrk.hlsmeta"), ec)  ||
         // The yt-dlp fallback writes straight into the output file, so its
         // own partial IS this path; the plan file beside it is the evidence.
-        fs::exists(path + ".ytdlp", ec))
+        fs::exists(fs::u8path(path + ".ytdlp"), ec))
         return path;
-    const fs::path p(path);
-    const std::string stem = p.stem().string();
-    const std::string ext  = p.extension().string();
+    const std::string stem = p.stem().u8string();
+    const std::string ext  = p.extension().u8string();
     const fs::path    dir  = p.parent_path();
     for (int i = 1; i < 1000; ++i) {
-        fs::path cand = dir / (stem + " (" + std::to_string(i) + ")" + ext);
-        if (!fs::exists(cand, ec)) return cand.string();
+        fs::path cand = dir / fs::u8path(stem + " (" + std::to_string(i) + ")" + ext);
+        if (!fs::exists(cand, ec)) return cand.u8string();
     }
     return path;   // absurd collision count: fall back to the old behavior
 }
@@ -48,91 +50,170 @@ void FinalizeCancelled(DownloadResult& res, bool cancelled) {
     res.error_message = "Download stopped.";
 }
 
-// --- libcurl helpers -------------------------------------------------------
+// --- Direct OS file writer -------------------------------------------------
+// Bypasses std::fstream / UCRT's 4 KB FILE* buffer and writes large, aligned
+// blocks directly at explicit byte offsets via OVERLAPPED WriteFile. In
+// chunked mode all workers share ONE handle guarded by write_mtx_ so NTFS
+// never sees 8-16 concurrent handles fighting over FCB allocation locks or
+// interleaving physical cluster allocations across a multi-GB sparse file.
+struct FileWriter {
+#if defined(_WIN32)
+    HANDLE      handle = INVALID_HANDLE_VALUE;
+#else
+    std::fstream stream;
+#endif
+    std::mutex* mtx = nullptr;
 
-// Extended progress context: abort flag + live byte counter for real-time UI.
-struct XferCtx {
-    std::atomic<bool>*     stop;
-    std::atomic<uint64_t>* live;
-    curl_off_t             prev = 0;
+    ~FileWriter() { Close(); }
+
+    bool Open(const std::string& utf8_path, bool truncate) {
+        Close();
+#if defined(_WIN32)
+        const std::wstring wpath = fs::u8path(utf8_path).wstring();
+        const DWORD disp = truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
+        handle = CreateFileW(wpath.c_str(), GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return handle != INVALID_HANDLE_VALUE;
+#else
+        auto mode = std::ios::binary | std::ios::in | std::ios::out;
+        if (truncate) mode |= std::ios::trunc;
+        stream.open(fs::u8path(utf8_path), mode);
+        return static_cast<bool>(stream);
+#endif
+    }
+
+    bool WriteAt(uint64_t offset, const char* data, size_t len) {
+        if (len == 0) return true;
+        std::unique_lock<std::mutex> lk;
+        if (mtx) lk = std::unique_lock<std::mutex>(*mtx);
+#if defined(_WIN32)
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        size_t written = 0;
+        while (written < len) {
+            const uint64_t pos = offset + written;
+            const DWORD want = static_cast<DWORD>(
+                std::min<size_t>(len - written, 0x40000000u));
+            OVERLAPPED ov{};
+            ov.Offset     = static_cast<DWORD>(pos & 0xFFFFFFFFull);
+            ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+            DWORD got = 0;
+            if (!WriteFile(handle, data + written, want, &got, &ov) || got == 0)
+                return false;
+            written += got;
+        }
+        return true;
+#else
+        stream.clear();
+        stream.seekp(static_cast<std::streamoff>(offset));
+        stream.write(data, static_cast<std::streamsize>(len));
+        return stream.good();
+#endif
+    }
+
+    void ClearSparseFlag() {
+#if defined(_WIN32)
+        if (handle == INVALID_HANDLE_VALUE) return;
+        FILE_SET_SPARSE_BUFFER ssb{};
+        ssb.SetSparse = FALSE;
+        DWORD unused = 0;
+        DeviceIoControl(handle, FSCTL_SET_SPARSE, &ssb, sizeof(ssb),
+                        nullptr, 0, &unused, nullptr);
+#endif
+    }
+
+    void Close() {
+#if defined(_WIN32)
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (stream.is_open()) stream.close();
+#endif
+    }
 };
 
-static int CurlProgressXfer(void* clientp,
-                            curl_off_t /*dltotal*/,
-                            curl_off_t dlnow,
-                            curl_off_t /*ultotal*/,
-                            curl_off_t /*ulnow*/) {
-    auto* ctx = static_cast<XferCtx*>(clientp);
-    if (ctx->stop->load(std::memory_order_relaxed)) return 1;
-    curl_off_t delta = dlnow - ctx->prev;
-    if (delta > 0) {
-        ctx->live->fetch_add(static_cast<uint64_t>(delta),
-                             std::memory_order_relaxed);
-        ctx->prev = dlnow;
-    }
-    return 0;
-}
+// --- libcurl helpers -------------------------------------------------------
 
-// Per-worker RAM write buffer (4 MB). Accumulating incoming socket reads into
-// multi-megabyte blocks before touching the file turns millions of 4-16 KB
-// writes into large, contiguous, 64 KB-aligned flushes. Without this, 8-16
-// threads writing tiny slices into a 50 GB NTFS sparse file allocate physical
-// clusters interleaved across threads — fragmenting the file into hundreds of
-// thousands of 64 KB extents and thrashing the FTL mapping cache on DRAM-less
-// SSDs.
+// Per-worker RAM write buffer (4 MB). Topping the buffer up to an EXACT 4 MB
+// multiple before flushing guarantees every intermediate write lands on a
+// 64 KB NTFS sparse compression unit and 4 KB NAND page boundary instead of
+// flushing jagged TCP-packet-sized remainders that trigger read-modify-write.
 constexpr size_t kWriteBufferSize = 4 * 1024 * 1024;
 constexpr long   kCurlBufferSize  = 128L * 1024L;
 
-// Write callback: buffers received bytes in RAM and flushes them in large
-// sequential blocks to the part's open file, bumping a done-counter. We pass
-// pointers via void* userdata to avoid exposing the private Part type here.
+// Write callback context: accumulates incoming socket reads in RAM and flushes
+// exact buf_cap blocks through FileWriter. `disk_done` ONLY advances after
+// WriteAt succeeds so resume sidecars and retry offsets never outrun disk.
 struct WriteCtx {
-    std::atomic<uint64_t>* done_counter;
-    std::fstream*         out;
-    std::vector<char>*    buf;
+    CURL*                   curl         = nullptr;
+    FileWriter*             writer       = nullptr;
+    std::vector<char>*      buf          = nullptr;
+    std::atomic<uint64_t>*  disk_done    = nullptr; // bytes actually on disk
+    std::atomic<uint64_t>*  ui_done      = nullptr; // real-time per-worker counter
+    std::atomic<uint64_t>*  live_bytes   = nullptr; // real-time global counter
+    uint64_t                write_offset = 0;
     // How many bytes this request is still entitled to write, counted down as
     // they arrive. `limited` is separate from a zero count on purpose: once a
     // window is exactly filled `remaining` IS 0, and that must keep meaning
     // "not one more byte" rather than turning into "no limit". Unlimited is
     // the streaming case, where the whole response IS the file and there is
     // nothing after it to overwrite.
-    bool                  limited   = false;
-    uint64_t              remaining = 0;
-    size_t                buf_cap   = kWriteBufferSize;
+    bool                    limited      = false;
+    uint64_t                remaining    = 0;
+    size_t                  buf_cap      = kWriteBufferSize;
     // Set when a write was refused for running past the window. This is a
     // property of the SERVER, not of the connection, so it is worth telling
     // apart from an ordinary write error: retrying earns the same answer five
     // more times, a minute later, for nothing.
-    bool                  overflowed = false;
+    bool                    overflowed   = false;
+    bool                    write_failed = false;
 
-    void LimitTo(uint64_t bytes) {
-        limited = true;
-        remaining = bytes;
-        overflowed = false;
+    void BeginAttempt(CURL* easy, uint64_t start_offset,
+                      bool is_limited, uint64_t limit_bytes) {
+        curl         = easy;
+        write_offset = start_offset;
+        limited      = is_limited;
+        remaining    = limit_bytes;
+        overflowed   = false;
+        write_failed = false;
         if (buf) buf->clear();
-        buf_cap = bytes < kWriteBufferSize ? static_cast<size_t>(bytes)
-                                           : kWriteBufferSize;
+        buf_cap = (is_limited && limit_bytes < kWriteBufferSize)
+                      ? static_cast<size_t>(limit_bytes)
+                      : kWriteBufferSize;
     }
-    void NoLimit() {
-        limited = false;
-        remaining = 0;
-        overflowed = false;
-        if (buf) buf->clear();
-        buf_cap = kWriteBufferSize;
+
+    static void SubtractClamped(std::atomic<uint64_t>* ctr, size_t n) {
+        if (!ctr || n == 0) return;
+        uint64_t cur = ctr->load(std::memory_order_relaxed);
+        while (!ctr->compare_exchange_weak(
+            cur, cur >= n ? cur - n : 0, std::memory_order_relaxed)) {}
     }
 
     bool Flush() {
-        if (!buf || buf->empty()) return out->good();
+        if (!buf || buf->empty()) return !write_failed;
         const size_t n = buf->size();
-        out->write(buf->data(), static_cast<std::streamsize>(n));
+        const bool ok = writer && writer->WriteAt(write_offset, buf->data(), n);
         buf->clear();
-        if (!out->good()) {
-            // Roll back the buffered bytes that never made it onto disk so a
-            // failed flush cannot report a corrupt/incomplete range as done.
-            *done_counter -= n;
+        if (!ok) {
+            write_failed = true;
+            SubtractClamped(ui_done, n);
+            SubtractClamped(live_bytes, n);
             return false;
         }
+        write_offset += n;
+        if (disk_done) disk_done->fetch_add(n, std::memory_order_relaxed);
         return true;
+    }
+
+    // Drop buffered bytes that won't be written (e.g. cancelled/overflowed chunk).
+    void DiscardBuffered() {
+        if (!buf || buf->empty()) return;
+        const size_t n = buf->size();
+        buf->clear();
+        SubtractClamped(ui_done, n);
+        SubtractClamped(live_bytes, n);
     }
 };
 
@@ -146,6 +227,15 @@ static size_t CurlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
     const size_t bytes = size * nmemb;
     if (bytes == 0) return 0;
     auto* ctx = static_cast<WriteCtx*>(userdata);
+
+    // With CURLOPT_FOLLOWLOCATION enabled, libcurl still delivers 3xx redirect
+    // HTML bodies to the write callback before following Location. Ignore them
+    // so redirect pages cannot corrupt byte 0 or trigger a false range overrun.
+    if (ctx->curl) {
+        long code = 0;
+        curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &code);
+        if (code >= 300 && code < 400) return bytes;
+    }
 
     // Every connection writes into ONE shared output file at its own offset,
     // so a response that runs past the range it was asked for does not just
@@ -164,24 +254,35 @@ static size_t CurlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
     if (ctx->buf && ctx->buf_cap > 0) {
         if (ctx->buf->capacity() < ctx->buf_cap)
             ctx->buf->reserve(ctx->buf_cap);
-        if (ctx->buf->size() + bytes > kWriteBufferSize) {
-            if (!ctx->Flush()) return 0;
-        }
-        if (bytes >= kWriteBufferSize) {
-            ctx->out->write(ptr, static_cast<std::streamsize>(bytes));
-            if (!ctx->out->good()) return 0;
-        } else {
-            ctx->buf->insert(ctx->buf->end(), ptr, ptr + bytes);
+        size_t pos = 0;
+        while (pos < bytes) {
+            const size_t space = ctx->buf_cap - ctx->buf->size();
+            const size_t take = std::min(space, bytes - pos);
+            ctx->buf->insert(ctx->buf->end(), ptr + pos, ptr + pos + take);
+            pos += take;
+            if (ctx->ui_done)
+                ctx->ui_done->fetch_add(take, std::memory_order_relaxed);
+            if (ctx->live_bytes)
+                ctx->live_bytes->fetch_add(take, std::memory_order_relaxed);
+            if (ctx->buf->size() >= ctx->buf_cap) {
+                if (!ctx->Flush()) return 0;
+            }
         }
     } else {
-        ctx->out->write(ptr, static_cast<std::streamsize>(bytes));
-        // A failed write (disk full, I/O error) must NOT advance the counter or
-        // we'd report a corrupt file as complete. Returning fewer bytes than
-        // requested makes libcurl abort the transfer with a write error.
-        if (!ctx->out->good()) return 0;
+        if (!ctx->writer ||
+            !ctx->writer->WriteAt(ctx->write_offset, ptr, bytes)) {
+            ctx->write_failed = true;
+            return 0;
+        }
+        ctx->write_offset += bytes;
+        if (ctx->disk_done)
+            ctx->disk_done->fetch_add(bytes, std::memory_order_relaxed);
+        if (ctx->ui_done)
+            ctx->ui_done->fetch_add(bytes, std::memory_order_relaxed);
+        if (ctx->live_bytes)
+            ctx->live_bytes->fetch_add(bytes, std::memory_order_relaxed);
     }
     if (ctx->limited) ctx->remaining -= bytes;
-    *ctx->done_counter += bytes;
     return bytes;
 }
 
@@ -480,11 +581,14 @@ void Downloader::Start(const std::string& url, const std::string& output_path,
     total_chunks_   = 0;
     chunk_size_     = 0;
     resuming_       = false;
+    file_is_sparse_ = false;
+    fail_reason_.clear();
     completed_.reset();
-    claimed_.reset();
+    chunk_writer_.reset();
     worker_states_.reset();
     supports_range_ = false;
     any_failed_.store(false);
+    next_chunk_.store(0);
     downloaded_.store(0);
     live_bytes_.store(0);
     chunks_left_.store(0);
@@ -519,6 +623,17 @@ void Downloader::Start(const std::string& url, const std::string& output_path,
         if (chunked_mode_) {
             for (auto& w : workers_)
                 if (w.joinable()) w.join();
+            // Clear the NTFS sparse attribute once every chunk is on disk so
+            // finished multi-GB downloads do not remain permanently sparse,
+            // then close the shared handle before completion callbacks fire.
+            if (chunk_writer_) {
+                if (!any_failed_.load() && !stop_requested_.load() &&
+                    file_is_sparse_) {
+                    chunk_writer_->ClearSparseFlag();
+                }
+                chunk_writer_->Close();
+                chunk_writer_.reset();
+            }
             // Ensure the final chunk bitmap is flushed if the run stopped or
             // failed after a throttled worker save.
             if (any_failed_.load() || stop_requested_.load())
@@ -559,7 +674,10 @@ void Downloader::Start(const std::string& url, const std::string& output_path,
             if (all_ok) {
                 // The file is already the final output (segments wrote
                 // directly into it), so nothing to merge.
-                const uint64_t final_bytes = total > 0 ? total : live_bytes_.load();
+                const uint64_t final_bytes = total > 0
+                    ? total
+                    : (!parts_.empty() ? parts_[0].done.load()
+                                       : live_bytes_.load());
                 result_.status = DownloadStatus::Completed;
                 result_.file_path = output_path_;
                 result_.total_bytes = static_cast<double>(final_bytes);
@@ -577,7 +695,8 @@ void Downloader::Start(const std::string& url, const std::string& output_path,
         // On stop/failure keep both so the download can be resumed.
         if (result_.status == DownloadStatus::Completed) {
             std::error_code ec;
-            fs::remove(output_path_ + ".odmprog", ec);
+            fs::remove(fs::u8path(output_path_ + ".odmprog"), ec);
+            fs::remove(fs::u8path(output_path_ + ".odmprog.tmp"), ec);
         }
 
         {
@@ -701,15 +820,15 @@ bool Downloader::Probe(const std::string& url,
     // Fix up the output filename from the server's headers BEFORE checking
     // for resume, so .part files resolve to the final (extension-bearing) name.
     {
-        fs::path p(output_path_);
-        if (p.extension().string().empty()) {
+        fs::path p = fs::u8path(output_path_);
+        if (p.extension().u8string().empty()) {
             std::string server_name = FileNameFromDisposition(content_disposition_);
             if (!server_name.empty()) {
                 std::string safe = SanitizeForPath(server_name);
-                if (!safe.empty() && fs::path(safe).extension().string().empty())
+                if (!safe.empty() && fs::u8path(safe).extension().u8string().empty())
                     safe += ExtensionForType(content_type_, content_disposition_);
                 if (!safe.empty())
-                    output_path_ = (p.parent_path() / safe).string();
+                    output_path_ = (p.parent_path() / fs::u8path(safe)).u8string();
             } else {
                 std::string ext = ExtensionForType(content_type_, content_disposition_);
                 if (!ext.empty()) output_path_ += ext;
@@ -849,48 +968,62 @@ std::string Downloader::ExtensionForType(const std::string& content_type,
     return "";
 }
 
-void Downloader::Preallocate(const std::string& path, uint64_t total) {
+bool Downloader::Preallocate(const std::string& path, uint64_t total,
+                             bool* out_sparse) {
+    if (out_sparse) *out_sparse = false;
     std::error_code ec;
+    const fs::path fpath = fs::u8path(path);
     // Keep an existing file that's already the right size (resume case).
-    if (fs::exists(path, ec) && fs::file_size(path, ec) == total) return;
+    if (fs::exists(fpath, ec) && !ec && fs::file_size(fpath, ec) == total && !ec) {
+#if defined(_WIN32)
+        if (out_sparse) {
+            const DWORD attrs = GetFileAttributesW(fpath.wstring().c_str());
+            *out_sparse = (attrs != INVALID_FILE_ATTRIBUTES) &&
+                          ((attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0);
+        }
+#endif
+        return true;
+    }
 
 #if defined(_WIN32)
-    // Create a sparse file so the OS doesn't physically write `total` zero
-    // bytes up front — essential for multi-GB downloads. The path is passed
-    // through std::filesystem so Unicode handling matches the fstream calls
-    // used elsewhere in this file.
-    std::filesystem::path fpath(path);
+    // Create a sparse file so NTFS doesn't physically write `total` zero bytes
+    // up front — essential for multi-GB downloads. Never fall back to
+    // seekp(total-1)+put(0) on Windows: writing one byte at EOF on a non-sparse
+    // file forces the kernel to synchronously zero-fill the entire file.
     HANDLE h = CreateFileW(fpath.wstring().c_str(), GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        DWORD unused = 0;
-        DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0,
-                        &unused, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD unused = 0;
+    const bool sparse = DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0,
+                                        nullptr, 0, &unused, nullptr) != 0;
+    if (out_sparse) *out_sparse = sparse;
+    bool ok = true;
+    if (total > 0) {
         LARGE_INTEGER sz;
         sz.QuadPart = static_cast<LONGLONG>(total);
-        SetFilePointerEx(h, sz, nullptr, FILE_END);
-        SetEndOfFile(h);
-        CloseHandle(h);
-        return;
+        ok = SetFilePointerEx(h, sz, nullptr, FILE_BEGIN) != 0 &&
+             SetEndOfFile(h) != 0;
     }
-    // Fall through to the portable path below if the Win32 call failed.
-#endif
-
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) return;
+    CloseHandle(h);
+    return ok;
+#else
+    std::ofstream f(fpath, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
     if (total > 0) {
         f.seekp(static_cast<std::streamoff>(total - 1));
         if (f) f.put(0);   // extends the file to `total` bytes
     }
     f.close();
+    return static_cast<bool>(f);
+#endif
 }
 
 std::vector<uint8_t> Downloader::LoadProgress(const std::string& output_path,
                                               uint64_t& out_done) {
     std::vector<uint8_t> bm;
     out_done = 0;
-    std::ifstream f(output_path + ".odmprog", std::ios::binary);
+    std::ifstream f(fs::u8path(output_path + ".odmprog"), std::ios::binary);
     if (!f) return bm;
 
     // Header: magic, version, total, chunk_size, total_chunks, url_hash,
@@ -978,11 +1111,25 @@ void Downloader::SaveAllProgress() {
         buf.push_back(b);
     }
 
-    std::ofstream f(output_path_ + ".odmprog",
-                   std::ios::binary | std::ios::trunc);
-    if (!f) return;
-    f.write(reinterpret_cast<const char*>(buf.data()),
-            static_cast<std::streamsize>(buf.size()));
+    // Atomic replace via a sibling .tmp file so a crash or power loss mid-write
+    // never truncates .odmprog to zero bytes and wipes multi-GB resume state.
+    const fs::path prog_path = fs::u8path(output_path_ + ".odmprog");
+    const fs::path tmp_path  = fs::u8path(output_path_ + ".odmprog.tmp");
+    {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        f.write(reinterpret_cast<const char*>(buf.data()),
+                static_cast<std::streamsize>(buf.size()));
+        f.flush();
+        if (!f) return;
+    }
+#if defined(_WIN32)
+    MoveFileExW(tmp_path.wstring().c_str(), prog_path.wstring().c_str(),
+                MOVEFILE_REPLACE_EXISTING);
+#else
+    std::error_code ec;
+    fs::rename(tmp_path, prog_path, ec);
+#endif
 
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -990,16 +1137,19 @@ void Downloader::SaveAllProgress() {
 }
 
 void Downloader::SaveProgressThrottled() {
-    if (chunks_left_.load(std::memory_order_relaxed) == 0) {
-        SaveAllProgress();
-        return;
-    }
+    // When the final chunk completes, the orchestrator removes .odmprog right
+    // after joining workers (and flushes it explicitly on stop/failure).
+    if (chunks_left_.load(std::memory_order_relaxed) == 0) return;
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    const int64_t prev = last_progress_save_ms_.load(std::memory_order_relaxed);
-    if (now_ms - prev >= 250) {
-        SaveAllProgress();
-    }
+    int64_t prev = last_progress_save_ms_.load(std::memory_order_relaxed);
+    if (now_ms - prev < 2000) return;
+    // CAS ensures at most one worker claims each 2s save window instead of all
+    // 8 workers piling onto progress_file_mtx_ to overwrite the same sidecar.
+    if (!last_progress_save_ms_.compare_exchange_strong(
+            prev, now_ms, std::memory_order_relaxed))
+        return;
+    SaveAllProgress();
 }
 
 // FNV-1a 64-bit: a small, stable hash used only to bind a sidecar to its URL.
@@ -1141,8 +1291,9 @@ void Downloader::LaunchParts(const std::string& url, uint64_t total,
     uint64_t resumed = 0;
     if (n == 1 && total > 0 && supports_range) {
         std::error_code ec;
-        bool file_ok = fs::exists(output_path_, ec) &&
-                       fs::file_size(output_path_, ec) == total;
+        const fs::path fpath = fs::u8path(output_path_);
+        bool file_ok = fs::exists(fpath, ec) && !ec &&
+                       fs::file_size(fpath, ec) == total && !ec;
         if (file_ok) {
             uint64_t done = 0;
             std::vector<uint8_t> bm = LoadProgress(output_path_, done);
@@ -1154,7 +1305,7 @@ void Downloader::LaunchParts(const std::string& url, uint64_t total,
     // Pre-allocate the final file once; segments write into it directly.
     // (Keeps an existing file that is already the right size — the resume
     // case above — and creates a fresh sparse file otherwise.)
-    if (total > 0) Preallocate(output_path_, total);
+    if (total > 0) Preallocate(output_path_, total, &file_is_sparse_);
 
     uint64_t base = 0;
     uint64_t each = (n > 0 && total > 0) ? (total / n) : 0;
@@ -1222,7 +1373,6 @@ void Downloader::LaunchChunks(const std::string& url, uint64_t total) {
     // leaves the values indeterminate in C++17, which could make a never-
     // downloaded chunk look "completed" and leave a sparse hole in the file.
     completed_.reset(new std::atomic<uint8_t>[total_chunks_]());
-    claimed_.reset(new std::atomic<uint8_t>[total_chunks_]());
 
     // A sidecar describes bytes sitting in the output FILE, and LoadProgress
     // only validates the sidecar's own header — size, chunking, URL — never
@@ -1237,11 +1387,29 @@ void Downloader::LaunchChunks(const std::string& url, uint64_t total) {
     bool partial_intact = false;
     {
         std::error_code ec;
-        partial_intact = fs::exists(output_path_, ec) &&
-                         fs::file_size(output_path_, ec) == total;
+        const fs::path fpath = fs::u8path(output_path_);
+        partial_intact = fs::exists(fpath, ec) && !ec &&
+                         fs::file_size(fpath, ec) == total && !ec;
     }
 
-    Preallocate(output_path_, total);
+    if (!Preallocate(output_path_, total, &file_is_sparse_)) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        fail_reason_ = "Cannot allocate output file (disk full or permission denied)";
+        any_failed_.store(true);
+        stop_requested_.store(true);
+        return;
+    }
+
+    chunk_writer_ = std::make_unique<FileWriter>();
+    chunk_writer_->mtx = &write_mtx_;
+    if (!chunk_writer_->Open(output_path_, /*truncate=*/total == 0)) {
+        chunk_writer_.reset();
+        std::lock_guard<std::mutex> lk(mtx_);
+        fail_reason_ = "Cannot open output file";
+        any_failed_.store(true);
+        stop_requested_.store(true);
+        return;
+    }
 
     // Restore completed chunks from the resume sidecar. LoadProgress only
     // returns a bitmap when its header matches this exact job, so it's either
@@ -1255,20 +1423,21 @@ void Downloader::LaunchChunks(const std::string& url, uint64_t total) {
         // mislead a later run either (UniquifyPath reads it as "a download is
         // in progress here" and pins the path on its account).
         std::error_code ec;
-        fs::remove(output_path_ + ".odmprog", ec);
+        fs::remove(fs::u8path(output_path_ + ".odmprog"), ec);
+        fs::remove(fs::u8path(output_path_ + ".odmprog.tmp"), ec);
     }
     uint64_t resumed = 0, resumed_chunks = 0;
     if (bm.size() >= total_chunks_) {
         for (uint64_t i = 0; i < total_chunks_; ++i) {
             if (bm[i]) {
-                completed_[i].store(1);
-                claimed_[i].store(1);          // done chunks are never re-claimed
+                completed_[i].store(1, std::memory_order_relaxed);
                 resumed += ChunkSize(i);
                 ++resumed_chunks;
             }
         }
     }
     resuming_ = (resumed > 0);
+    next_chunk_.store(0, std::memory_order_relaxed);
     downloaded_.store(resumed);
     live_bytes_.store(resumed);
     chunks_left_.store(total_chunks_ - resumed_chunks);
@@ -1287,26 +1456,15 @@ void Downloader::LaunchChunks(const std::string& url, uint64_t total) {
         workers_.emplace_back(&Downloader::WorkerThread, this, url, i);
 }
 
-bool Downloader::ClaimChunk(uint64_t idx) {
-    uint8_t expected = 0;
-    return claimed_[idx].compare_exchange_strong(expected, 1);
-}
-
 void Downloader::WorkerThread(const std::string& url, int widx) {
     active_workers_.fetch_add(1);
     WorkerState* ws = worker_states_ ? &worker_states_[widx] : nullptr;
 
-    std::fstream out;
-    if (total_ > 0)
-        out.open(output_path_,
-                std::ios::binary | std::ios::in | std::ios::out);
-    else
-        out.open(output_path_,
-                std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
-    if (!out) {
+    if (!chunk_writer_) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (fail_reason_.empty()) fail_reason_ = "Cannot open output file";
         any_failed_.store(true);
+        stop_requested_.store(true);
         active_workers_.fetch_sub(1);
         return;
     }
@@ -1317,9 +1475,8 @@ void Downloader::WorkerThread(const std::string& url, int widx) {
     // handshake on each one.
     CURL* curl = curl_easy_init();
     if (!curl) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (fail_reason_.empty()) fail_reason_ = "curl_easy_init failed";
-        any_failed_.store(true);
+        { std::lock_guard<std::mutex> lk(mtx_); if (fail_reason_.empty()) fail_reason_ = "curl_easy_init failed"; }
+        any_failed_.store(true); stop_requested_.store(true);
         active_workers_.fetch_sub(1);
         return;
     }
@@ -1329,77 +1486,78 @@ void Downloader::WorkerThread(const std::string& url, int widx) {
     std::vector<char> write_buf;
     const int kMaxAttempts = 6;
 
-    // Claim chunks in contiguous order so all active connections stay within a
-    // tight sliding LBA window instead of scattering writes gigabytes apart
-    // across a 50 GB sparse file when one connection runs faster than another.
-    for (uint64_t idx = 0;
-         idx < total_chunks_ && !stop_requested_.load(); ++idx) {
-        if (completed_[idx].load()) continue;     // resume: already done
-        if (!ClaimChunk(idx)) continue;           // another worker owns it
+    // Pull chunks in contiguous order from one atomic cursor so all active
+    // connections stay within a tight sliding LBA window without CAS-scanning.
+    while (!stop_requested_.load(std::memory_order_relaxed)) {
+        const uint64_t idx = next_chunk_.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= total_chunks_) break;
+        if (completed_[idx].load(std::memory_order_relaxed)) continue;
 
         uint64_t off = (total_ == 0) ? 0 : idx * chunk_size_;
         uint64_t cs  = ChunkSize(idx);
         uint64_t end = (total_ == 0) ? 0 : off + cs;
 
         // Publish this worker's live chunk state for the UI.
-        std::atomic<uint64_t> fallback_done{0};
-        std::atomic<uint64_t>* done_ctr = &fallback_done;
+        std::atomic<uint64_t>* ui_done_ctr = nullptr;
         if (ws) {
-            ws->chunk_idx.store(idx);
-            ws->chunk_size.store(cs);
-            ws->chunk_done.store(0);
-            ws->active.store(1);
-            done_ctr = &ws->chunk_done;
+            ws->chunk_idx.store(idx, std::memory_order_relaxed);
+            ws->chunk_size.store(cs, std::memory_order_relaxed);
+            ws->chunk_done.store(0, std::memory_order_relaxed);
+            ws->active.store(1, std::memory_order_relaxed);
+            ui_done_ctr = &ws->chunk_done;
         }
 
         std::string err;
-        uint64_t got = DownloadRange(curl, url, out, write_buf, off, end,
-                                     kMaxAttempts, &err, done_ctr);
-        if (ws) ws->active.store(0);
+        const bool ok = DownloadRange(curl, url, *chunk_writer_, write_buf,
+                                      off, end, kMaxAttempts, &err, ui_done_ctr);
+        if (ws) ws->active.store(0, std::memory_order_relaxed);
         if (stop_requested_.load()) break;
-        if (got == 0) {
+        if (!ok) {
             std::lock_guard<std::mutex> lk(mtx_);
             if (fail_reason_.empty()) fail_reason_ = err;
             any_failed_.store(true);
             stop_requested_.store(true);   // abort the other workers
             break;
         }
-        completed_[idx].store(1);
-        downloaded_.fetch_add(cs);
-        chunks_left_.fetch_sub(1);
+        completed_[idx].store(1, std::memory_order_relaxed);
+        downloaded_.fetch_add(cs, std::memory_order_relaxed);
+        chunks_left_.fetch_sub(1, std::memory_order_relaxed);
         SaveProgressThrottled();
     }
 
-    out.close();
     active_workers_.fetch_sub(1);
 }
 
 bool Downloader::DownloadRange(CURL* curl, const std::string& url,
-                               std::fstream& out, std::vector<char>& write_buf,
+                               FileWriter& writer, std::vector<char>& write_buf,
                                uint64_t off, uint64_t end, int attempts,
                                std::string* err,
-                               std::atomic<uint64_t>* done_ctr) {
-    // `done_ctr` counts bytes written for this chunk; the caller owns it (a
-    // per-worker slot that the UI can snapshot) and resets it before the call.
-    std::atomic<uint64_t>& done = *done_ctr;
-    WriteCtx ctx{&done, &out, &write_buf};
-    XferCtx  xfer{&stop_requested_, &live_bytes_, 0};
+                               std::atomic<uint64_t>* ui_done_ctr) {
+    // `disk_done` counts bytes actually written to disk for this chunk;
+    // `ui_done_ctr` mirrors real-time received bytes for the detail modal.
+    std::atomic<uint64_t> disk_done{0};
+    WriteCtx ctx{};
+    ctx.writer     = &writer;
+    ctx.buf        = &write_buf;
+    ctx.disk_done  = &disk_done;
+    ctx.ui_done    = ui_done_ctr;
+    ctx.live_bytes = &live_bytes_;
     char ebuf[CURL_ERROR_SIZE] = {0};
 
     for (int attempt = 0; attempt < attempts; ++attempt) {
-        if (stop_requested_.load()) return 0;
+        if (stop_requested_.load()) return false;
 
         curl_easy_reset(curl);
         ApplyTlsPolicy(curl);
         curl_easy_setopt(curl, CURLOPT_COOKIELIST, "ALL");
 
-        uint64_t seg_start = off + done.load();   // resume from what we have
-        xfer.prev = 0;   // reset for this curl_easy_perform call
+        uint64_t seg_start = off + disk_done.load(std::memory_order_relaxed);
         // What this attempt may write, re-derived each time because a short
         // read moved seg_start forward. `end == 0` is the streaming case,
         // which owns the whole file and so has no ceiling.
-        if (end == 0) ctx.NoLimit();
-        else          ctx.LimitTo(end > seg_start ? end - seg_start : 0);
+        if (end == 0) ctx.BeginAttempt(curl, seg_start, false, 0);
+        else          ctx.BeginAttempt(curl, seg_start, true,
+                                       end > seg_start ? end - seg_start : 0);
         std::string range;
         if (end == 0) range.clear();                              // streaming
         else range = std::to_string(seg_start) + "-" +
@@ -1410,8 +1568,8 @@ bool Downloader::DownloadRange(CURL* curl, const std::string& url,
         curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, kCurlBufferSize);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWrite);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlProgressXfer);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &xfer);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlAbortIfStopped);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &stop_requested_);
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         if (end == 0) curl_easy_setopt(curl, CURLOPT_RANGE, nullptr);
         else          curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
@@ -1432,24 +1590,31 @@ bool Downloader::DownloadRange(CURL* curl, const std::string& url,
                              static_cast<curl_off_t>(per));
         }
 
-        out.clear();
-        out.seekp(static_cast<std::streamoff>(seg_start));
-
         CURLcode rc = curl_easy_perform(curl);
-        if (!ctx.Flush() && rc == CURLE_OK)
-            rc = CURLE_WRITE_ERROR;
-        out.flush();
+
+        // An incomplete chunk is never marked done in .odmprog, so on cancel
+        // or server overrun skip flushing the buffered tail to save disk I/O.
+        if (stop_requested_.load() || ctx.overflowed) {
+            ctx.DiscardBuffered();
+        } else {
+            if (!ctx.Flush() && rc == CURLE_OK)
+                rc = CURLE_WRITE_ERROR;
+        }
 
         long http_code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
-        if (stop_requested_.load()) return 0;
+        if (stop_requested_.load()) return false;
 
         // A server that overshoots the window will overshoot it again; there
         // is nothing here for the backoff to recover from.
         if (ctx.overflowed) {
             if (err) *err = "Server sent more data than the requested range";
-            return 0;
+            return false;
+        }
+        if (ctx.write_failed) {
+            if (err) *err = "Disk write failed (disk may be full)";
+            return false;
         }
 
         if (rc == CURLE_OK) {
@@ -1460,10 +1625,10 @@ bool Downloader::DownloadRange(CURL* curl, const std::string& url,
             const bool whole_file = (seg_start == 0 && off == 0 && end == total_);
             if (end != 0 && http_code != 206 && !whole_file) {
                 if (err) *err = "Server ignored Range request";
-                return 0;
+                return false;
             }
-            if (end == 0) return done.load();   // stream finished
-            if (done.load() >= (end - off)) return done.load();
+            if (end == 0) return disk_done.load() > 0;   // stream finished
+            if (disk_done.load() >= (end - off)) return true;
             // Short read: the loop retries from the corrected offset.
         } else if (err) {
             *err = std::string(ebuf);
@@ -1475,7 +1640,7 @@ bool Downloader::DownloadRange(CURL* curl, const std::string& url,
             InterruptibleSleep(delay_ms);
         }
     }
-    return 0;
+    return false;
 }
 
 void Downloader::FetchPart(const std::string& url, Part& part) {
@@ -1485,16 +1650,11 @@ void Downloader::FetchPart(const std::string& url, Part& part) {
     // the final output file (no temporary .part files). Multi-part (no Range
     // support) and streaming (unknown size) runs always start from 0.
 
-    // Open the shared output file. For range mode it was pre-allocated and
-    // must NEVER be truncated (other segments are writing to it); for the
-    // streaming (unknown-size) case it's the only writer, so trunc is fine.
-    std::fstream out;
-    if (part.size == 0)
-        out.open(part.temp_path,
-                std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
-    else
-        out.open(part.temp_path, std::ios::binary | std::ios::in | std::ios::out);
-    if (!out) {
+    // Open the output file. For range mode it was pre-allocated and must NEVER
+    // be truncated; for streaming (unknown-size) it's the only writer, so
+    // truncating is right.
+    FileWriter writer;
+    if (!writer.Open(part.temp_path, /*truncate=*/part.size == 0)) {
         part.ok = false;
         std::strncpy(part.error_buf, "Cannot open output file for writing",
                      CURL_ERROR_SIZE - 1);
@@ -1503,8 +1663,11 @@ void Downloader::FetchPart(const std::string& url, Part& part) {
     }
 
     std::vector<char> write_buf;
-    WriteCtx ctx{&part.done, &out, &write_buf};
-    XferCtx  xfer{&stop_requested_, &live_bytes_, 0};
+    WriteCtx ctx{};
+    ctx.writer     = &writer;
+    ctx.buf        = &write_buf;
+    ctx.disk_done  = &part.done;
+    ctx.live_bytes = &live_bytes_;
 
     const int kMaxAttempts = 6;
     bool succeeded = false;
@@ -1523,18 +1686,18 @@ void Downloader::FetchPart(const std::string& url, Part& part) {
         CurlGuard guard{curl};
         part.easy = curl;
 
-        // Continue from wherever the last (partial) attempt left off.
+        // Continue from wherever the last flushed attempt left off.
         uint64_t before    = part.done.load();
         uint64_t seg_start = part.offset + before;
-        xfer.prev = 0;   // reset for this curl_easy_perform call
         // Same ceiling as the chunk worker: this part owns [offset, offset+size)
         // and nothing beyond it. A zero size is the streaming case (one part,
         // whole file), where there is nothing after it to protect.
         if (part.size == 0) {
-            ctx.NoLimit();
+            ctx.BeginAttempt(curl, seg_start, false, 0);
         } else {
             const uint64_t part_end = part.offset + part.size;
-            ctx.LimitTo(part_end > seg_start ? part_end - seg_start : 0);
+            ctx.BeginAttempt(curl, seg_start, true,
+                             part_end > seg_start ? part_end - seg_start : 0);
         }
         std::string range;
         if (part.size == 0) {
@@ -1549,8 +1712,8 @@ void Downloader::FetchPart(const std::string& url, Part& part) {
         curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, kCurlBufferSize);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWrite);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlProgressXfer);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &xfer);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlAbortIfStopped);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &stop_requested_);
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         if (part.size == 0) curl_easy_setopt(curl, CURLOPT_RANGE, nullptr);
         else               curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
@@ -1575,18 +1738,17 @@ void Downloader::FetchPart(const std::string& url, Part& part) {
                              static_cast<curl_off_t>(per));
         }
 
-        // Position the file where this attempt should continue.
-        out.clear();
-        out.seekp(static_cast<std::streamoff>(seg_start));
-
         CURLcode rc = curl_easy_perform(curl);
-        if (!ctx.Flush() && rc == CURLE_OK)
-            rc = CURLE_WRITE_ERROR;
+        if (ctx.overflowed) {
+            ctx.DiscardBuffered();
+        } else {
+            if (!ctx.Flush() && rc == CURLE_OK)
+                rc = CURLE_WRITE_ERROR;
+        }
 
         long http_code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
         part.easy = nullptr;
-        out.flush();
 
         if (stop_requested_.load()) { part.ok = false; break; }
 
@@ -1596,6 +1758,13 @@ void Downloader::FetchPart(const std::string& url, Part& part) {
             part.ok = false;
             std::strncpy(part.error_buf,
                          "Server sent more data than the requested range",
+                         CURL_ERROR_SIZE - 1);
+            break;
+        }
+        if (ctx.write_failed) {
+            part.ok = false;
+            std::strncpy(part.error_buf,
+                         "Disk write failed (disk may be full)",
                          CURL_ERROR_SIZE - 1);
             break;
         }
@@ -1630,7 +1799,9 @@ void Downloader::FetchPart(const std::string& url, Part& part) {
         }
     }
 
-    out.close();
+    if (succeeded && part.size > 0 && file_is_sparse_)
+        writer.ClearSparseFlag();
+    writer.Close();
 
     if (stop_requested_.load())        part.ok = false;
     else if (succeeded)               part.ok = true;
@@ -1678,7 +1849,7 @@ void Downloader::ProgressLoop(uint64_t total) {
             info.total_bytes = static_cast<double>(total);
             sum = static_cast<double>(live_bytes_.load());
             for (const auto& p : parts_) {
-                if (p.done.load() < p.size) ++active;
+                if (p.size == 0 || p.done.load() < p.size) ++active;
             }
         }
         info.downloaded_bytes = sum;
@@ -1687,7 +1858,7 @@ void Downloader::ProgressLoop(uint64_t total) {
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - last_time).count();
         if (dt >= 0.5) {
-            last_speed = (sum - last_bytes) / dt;
+            last_speed = (sum >= last_bytes) ? (sum - last_bytes) / dt : 0.0;
             last_bytes = sum;
             last_time  = now;
         }
@@ -1695,11 +1866,9 @@ void Downloader::ProgressLoop(uint64_t total) {
 
         if (cb) cb(info);
 
-        // Persist legacy single-part progress ~once a second so a stopped /
-        // failed / killed run can resume near the point it reached. (Chunked
-        // mode already saves on every completed chunk.) Writing the ~56-byte
-        // sidecar once a second is negligible I/O.
-        if (!chunked_mode_ && ++ticks_since_save >= 10) {
+        // Persist legacy single-part progress ~every 2s so a stopped / failed /
+        // killed run can resume near the point it reached.
+        if (!chunked_mode_ && ++ticks_since_save >= 20) {
             ticks_since_save = 0;
             SaveAllProgress();
         }
@@ -1707,13 +1876,12 @@ void Downloader::ProgressLoop(uint64_t total) {
         // Sleep ~100ms.
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-        // Break when the work is actually finished. active_workers_ alone is
-        // NOT a finish signal at startup (this thread launches before the
-        // workers do) — trust it only after a failure drained the pool.
+        // Break when the work is actually finished. Never use live_bytes_ >=
+        // total_ as a finish condition: a transient retry could momentarily
+        // hit total_ before the last chunk commits.
         bool done = false;
         if (chunked_mode_) {
-            done = (total_ > 0 && live_bytes_.load() >= total_) ||
-                   (chunks_left_.load() == 0) ||
+            done = (chunks_left_.load() == 0) ||
                    (any_failed_.load() && active_workers_.load() == 0);
         } else {
             done = true;
@@ -1728,7 +1896,9 @@ void Downloader::ProgressLoop(uint64_t total) {
         ProgressInfo info{};
         info.id = id_;
         const uint64_t raw_total = chunked_mode_ ? total_ : total;
-        const uint64_t done_bytes = live_bytes_.load();
+        const uint64_t done_bytes = (!chunked_mode_ && raw_total == 0 && !parts_.empty())
+                                        ? parts_[0].done.load()
+                                        : live_bytes_.load();
         info.total_bytes = static_cast<double>(
             (raw_total == 0 && !stop_requested_.load() && !any_failed_.load())
                 ? done_bytes : raw_total);

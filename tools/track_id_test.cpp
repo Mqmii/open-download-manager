@@ -96,6 +96,10 @@ int main() {
         Check("is NOT reused while its .hlsparts directory is there",
               !odm::TrackDone(t, kPlaylistA));
         fs::remove_all(scratch / "d.mp4.vtrk.hlsparts", ec);
+        Write(scratch / "d.mp4.vtrk.odmprog", "partial chunk bitmap");
+        Check("is NOT reused while its .odmprog sidecar is there",
+              !odm::TrackDone(t, kPlaylistA));
+        fs::remove(scratch / "d.mp4.vtrk.odmprog", ec);
         Check("is reused once the workspace is gone",
               odm::TrackDone(t, kPlaylistA));
     }

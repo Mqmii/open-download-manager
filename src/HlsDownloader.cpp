@@ -199,6 +199,20 @@ bool HlsDownloader::Start(const std::string& url, const std::string& output_path
     if (req_headers_) { curl_slist_free_all(req_headers_); req_headers_ = nullptr; }
     for (const auto& h : req_ctx_.extra_headers)
         req_headers_ = curl_slist_append(req_headers_, h.c_str());
+    req_jar_lines_.clear();
+    if (!req_ctx_.cookie_jar.empty()) {
+        size_t pos = 0;
+        while (pos < req_ctx_.cookie_jar.size()) {
+            size_t nl = req_ctx_.cookie_jar.find('\n', pos);
+            if (nl == std::string::npos) nl = req_ctx_.cookie_jar.size();
+            std::string line = req_ctx_.cookie_jar.substr(pos, nl - pos);
+            pos = nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            if (std::count(line.begin(), line.end(), '\t') != 6) continue;
+            req_jar_lines_.push_back(std::move(line));
+        }
+    }
 
     segments_.clear(); init_url_.clear(); is_fmp4_ = false;
     init_off_ = init_len_ = 0; init_ranged_ = false;
@@ -223,6 +237,21 @@ DownloadResult HlsDownloader::WaitForCompletion() {
 }
 
 void HlsDownloader::ApplyRequestContext(CURL* curl, const std::string& url) const {
+    if (!req_jar_lines_.empty()) {
+        // Fast path: reuse pre-parsed cookie_jar lines instead of re-splitting
+        // the whole cookie jar string on every one of 2,000 HLS segments.
+        if (!req_ctx_.referrer.empty())
+            curl_easy_setopt(curl, CURLOPT_REFERER, req_ctx_.referrer.c_str());
+        if (!req_ctx_.user_agent.empty())
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, req_ctx_.user_agent.c_str());
+        if (req_headers_)
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, req_headers_);
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+        for (const std::string& line : req_jar_lines_)
+            curl_easy_setopt(curl, CURLOPT_COOKIELIST, line.c_str());
+        return;
+    }
     odm::ApplyRequestContext(curl, req_ctx_, url, req_headers_);
 }
 
@@ -332,6 +361,15 @@ bool HlsDownloader::LoadPlaylist(const std::string& url, std::string& out_body,
     curl_easy_setopt(curl, CURLOPT_USERAGENT, kDefaultUA);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     ApplyRequestContext(curl, url);
+    // Honor Stop() while fetching a slow playlist so closing or cancelling
+    // does not hang for the 30s transfer timeout.
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+        +[](void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+            auto* self = static_cast<HlsDownloader*>(clientp);
+            return (self->stop_requested_ || self->abort_) ? 1 : 0;
+        });
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, this);
     const CURLcode rc = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     char* eff = nullptr;
@@ -547,14 +585,14 @@ bool HlsDownloader::DecryptSegment(std::vector<uint8_t>& data, uint64_t seq) {
 // Part files + resume sidecar
 // ---------------------------------------------------------------------------
 
-std::string HlsDownloader::SegPath(uint64_t idx) const {
+fs::path HlsDownloader::SegPath(uint64_t idx) const {
     char name[32];
     std::snprintf(name, sizeof(name), "seg_%06llu.seg",
                   static_cast<unsigned long long>(idx));
-    return (parts_dir_ / name).string();
+    return parts_dir_ / name;
 }
 
-// Sidecar layout: magic 'IDH1' | version u32 | url_hash u64 | seg_count u64 |
+// Sidecar layout: magic 'ODH1' | version u32 | url_hash u64 | seg_count u64 |
 // is_fmp4 u8 | init_done u8 | completed bitmap (seg_count bytes).
 void HlsDownloader::SaveMeta() {
     std::lock_guard<std::mutex> lk(meta_mtx_);
@@ -574,15 +612,22 @@ void HlsDownloader::SaveMeta() {
     put(&fmp4, 1); put(&initb, 1);
     buf.insert(buf.end(), completed_.begin(), completed_.end());
 
-    const fs::path tmp = meta_path_.string() + ".tmp";
+    const fs::path tmp = fs::u8path(meta_path_.u8string() + ".tmp");
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return;
         f.write(reinterpret_cast<const char*>(buf.data()),
                 static_cast<std::streamsize>(buf.size()));
+        f.flush();
+        if (!f) return;
     }
+#if defined(_WIN32)
+    MoveFileExW(tmp.wstring().c_str(), meta_path_.wstring().c_str(),
+                MOVEFILE_REPLACE_EXISTING);
+#else
     std::error_code ec;
     fs::rename(tmp, meta_path_, ec);
+#endif
 }
 
 // Returns true when at least one segment was restored (i.e. this is a resume).
@@ -696,6 +741,11 @@ void HlsDownloader::Orchestrator() {
     //    the separate audio rendition of that variant's AUDIO group.
     std::string body, final_url;
     if (!LoadPlaylist(url_, body, final_url)) {
+        if (stop_requested_) {
+            result_.status = DownloadStatus::Stopped;
+            result_.file_path = output_path_;
+            return Finish();
+        }
         Fail("Failed to download playlist (network error or 403).");
         return Finish();
     }
@@ -710,6 +760,11 @@ void HlsDownloader::Orchestrator() {
         if (!audio_group.empty())
             audio_url_ = AudioRenditionUrl(body, final_url, audio_group);
         if (!LoadPlaylist(variant, body, final_url)) {
+            if (stop_requested_) {
+                result_.status = DownloadStatus::Stopped;
+                result_.file_path = output_path_;
+                return Finish();
+            }
             Fail("Failed to download variant playlist.");
             return Finish();
         }
@@ -723,11 +778,11 @@ void HlsDownloader::Orchestrator() {
     // 2. Correct the output extension: .mp4 for fMP4 or whenever a separate
     //    audio track will be muxed in; raw TS concat stays .ts.
     {
-        fs::path p(output_path_);
+        fs::path p = fs::u8path(output_path_);
         const std::string want = (is_fmp4_ || have_audio) ? ".mp4" : ".ts";
-        if (_stricmp(p.extension().string().c_str(), want.c_str()) != 0) {
+        if (_stricmp(p.extension().u8string().c_str(), want.c_str()) != 0) {
             p.replace_extension(want);
-            output_path_ = p.string();
+            output_path_ = p.u8string();
             if (path_resolved_cb_) path_resolved_cb_(id_, output_path_);
         }
         // The extension change can land on an existing finished file the
@@ -742,9 +797,9 @@ void HlsDownloader::Orchestrator() {
 
     // Splits either land directly in the output (single muxed track) or in
     // temp track files that the muxer combines at the end.
-    const fs::path vtrack = have_audio ? fs::path(output_path_ + ".vtrk")
-                                       : fs::path(output_path_);
-    const fs::path atrack(output_path_ + ".atrk");
+    const fs::path vtrack = have_audio ? fs::u8path(output_path_ + ".vtrk")
+                                       : fs::u8path(output_path_);
+    const fs::path atrack = fs::u8path(output_path_ + ".atrk");
 
     // Reports Stop/Fail through result_ after an aborted track run.
     auto track_aborted = [this]() {
@@ -757,7 +812,11 @@ void HlsDownloader::Orchestrator() {
 
     // 3. Video track (skipped when a resumed mux run already finished it —
     //    and only when the track on disk came from THIS playlist).
-    if (!(have_audio && TrackDone(vtrack, HashUrl(playlist_url_)))) {
+    if (have_audio && TrackDone(vtrack, HashUrl(playlist_url_))) {
+        std::error_code ec;
+        const auto vsz = fs::file_size(vtrack, ec);
+        if (!ec) bytes_done_ += vsz;
+    } else {
         if (!RunParsedTrack(vtrack)) { track_aborted(); return Finish(); }
     }
 
@@ -765,6 +824,7 @@ void HlsDownloader::Orchestrator() {
     if (have_audio) {
         std::string abody, afinal;
         if (!LoadPlaylist(audio_url_, abody, afinal)) {
+            if (stop_requested_) { track_aborted(); return Finish(); }
             Fail("Failed to download audio playlist.");
             return Finish();
         }
@@ -780,10 +840,10 @@ void HlsDownloader::Orchestrator() {
         }
 
         std::string mux_err;
-        if (!MuxAvTracks(vtrack.string(), atrack.string(), output_path_,
+        if (!MuxAvTracks(vtrack.u8string(), atrack.u8string(), output_path_,
                          &mux_err)) {
             std::error_code ec;
-            fs::remove(output_path_, ec);   // never leave a broken output
+            fs::remove(fs::u8path(output_path_), ec);   // never leave a broken output
             Fail("Failed to mux audio and video: " + mux_err);
             return Finish();
         }
@@ -804,8 +864,8 @@ void HlsDownloader::Orchestrator() {
 // Workspace + resume + key + init + workers + concat for the playlist that
 // is currently parsed into segments_/key_/init_url_.
 bool HlsDownloader::RunParsedTrack(const fs::path& track_file) {
-    parts_dir_ = track_file.string() + ".hlsparts";
-    meta_path_ = track_file.string() + ".hlsmeta";
+    parts_dir_ = fs::u8path(track_file.u8string() + ".hlsparts");
+    meta_path_ = fs::u8path(track_file.u8string() + ".hlsmeta");
     std::error_code ec;
     fs::create_directories(parts_dir_, ec);
     if (ec) { Fail("Failed to create the working directory."); return false; }
@@ -841,7 +901,8 @@ bool HlsDownloader::RunParsedTrack(const fs::path& track_file) {
         }
         std::ofstream f(parts_dir_ / "init.seg", std::ios::binary | std::ios::trunc);
         if (!f || !f.write(reinterpret_cast<const char*>(data.data()),
-                           static_cast<std::streamsize>(data.size()))) {
+                           static_cast<std::streamsize>(data.size())) ||
+            !f.flush()) {
             Fail("Failed to write the fMP4 init segment to disk.");
             return false;
         }
@@ -890,7 +951,9 @@ void HlsDownloader::Worker(int worker_index) {
         if (stop_requested_ || abort_) break;
         const uint64_t idx = next_seg_++;
         if (idx >= segments_.size()) break;
-        if (completed_[idx]) { segs_done_++; continue; }   // resume: skip
+        // LoadMeta() already counted restored segments in segs_done_; do not
+        // increment again or progress estimates are cut in half on resume.
+        if (completed_[idx]) continue;
 
         const Segment& seg = segments_[idx];
         if (!FetchSegment(seg.url, data, worker_index,
@@ -903,11 +966,12 @@ void HlsDownloader::Worker(int worker_index) {
             Fail("AES-128 decryption error (segment " + std::to_string(idx) + ").");
             break;
         }
-        const std::string path = SegPath(idx);
+        const fs::path path = SegPath(idx);
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         if (!f || !f.write(reinterpret_cast<const char*>(data.data()),
-                           static_cast<std::streamsize>(data.size()))) {
-            Fail("Failed to write segment to disk: " + path);
+                           static_cast<std::streamsize>(data.size())) ||
+            !f.flush()) {
+            Fail("Failed to write segment to disk: " + path.u8string());
             break;
         }
         f.close();
@@ -982,10 +1046,14 @@ bool HlsDownloader::ConcatTo(const fs::path& out_file) {
         return false;
     for (size_t i = 0; i < segments_.size(); ++i)
         if (!append(SegPath(i))) return false;
+    out.flush();
+    if (!out) return false;
     out.close();
+    if (!out) return false;
     std::error_code ec;
     fs::remove_all(parts_dir_, ec);
     fs::remove(meta_path_, ec);
+    fs::remove(fs::u8path(meta_path_.u8string() + ".tmp"), ec);
     // Stamp it before anyone can mistake it for another stream's track.
     WriteTrackId(out_file, HashUrl(playlist_url_));
     return true;

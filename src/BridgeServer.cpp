@@ -364,6 +364,7 @@ bool BridgeServer::Start(uint16_t port, AddCallback cb) {
 
     listen_sock_ = static_cast<uintptr_t>(s);
     port_ = port;
+    stop_flag_.store(false);
     running_.store(true);
     thread_ = std::thread(&BridgeServer::ListenLoop, this);
     return true;
@@ -373,6 +374,7 @@ bool BridgeServer::Start(uint16_t port, AddCallback cb) {
 void BridgeServer::Stop() {
 #if defined(_WIN32)
     running_.store(false);
+    stop_flag_.store(true);
     if (listen_sock_ != static_cast<uintptr_t>(~0ull)) {
         // Closing the socket unblocks accept() in the listener thread.
         closesocket(static_cast<SOCKET>(listen_sock_));
@@ -380,6 +382,10 @@ void BridgeServer::Stop() {
     }
     if (thread_.joinable()) thread_.join();
     for (auto& slot : client_slots_) {
+        // Unblock any stalled client recv/send so shutdown is immediate.
+        const uintptr_t cs = slot->sock.exchange(static_cast<uintptr_t>(~0ull));
+        if (cs != static_cast<uintptr_t>(~0ull))
+            closesocket(static_cast<SOCKET>(cs));
         if (slot->th.joinable()) slot->th.join();
     }
     client_slots_.clear();
@@ -412,20 +418,29 @@ void BridgeServer::ListenLoop() {
                 ++it;
             }
         }
-        // Cap concurrency at 8 simultaneous connections so a burst of requests
-        // cannot spawn unbounded threads while /ytformats still runs off the
-        // accept loop and never blocks /ping or /add.
+        // Cap concurrency at 8 active workers without head-of-line blocking on
+        // slot 0 (which may be running a multi-second /ytformats subprocess).
         if (client_slots_.size() >= 8) {
-            if (client_slots_.front()->th.joinable())
-                client_slots_.front()->th.join();
-            client_slots_.erase(client_slots_.begin());
+            static const char kBusy[] =
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 26\r\n"
+                "Connection: close\r\n\r\n"
+                "{\"ok\":false,\"error\":\"busy\"}";
+            send(c, kBusy, static_cast<int>(sizeof(kBusy) - 1), 0);
+            closesocket(c);
+            continue;
         }
 
         auto slot = std::make_unique<ClientSlot>();
+        slot->sock.store(static_cast<uintptr_t>(c), std::memory_order_relaxed);
         ClientSlot* raw_slot = slot.get();
         slot->th = std::thread([this, c, raw_slot] {
             HandleClient(static_cast<uintptr_t>(c));
-            closesocket(c);
+            const uintptr_t cs =
+                raw_slot->sock.exchange(static_cast<uintptr_t>(~0ull));
+            if (cs != static_cast<uintptr_t>(~0ull))
+                closesocket(static_cast<SOCKET>(cs));
             raw_slot->done.store(true, std::memory_order_release);
         });
         client_slots_.push_back(std::move(slot));
@@ -722,7 +737,7 @@ void BridgeServer::HandleClient(uintptr_t client) {
             return;
         }
         std::vector<int> heights;
-        ytdlp::ListHeights(m["url"], &heights);
+        ytdlp::ListHeights(m["url"], &heights, &stop_flag_);
         std::string body = "{\"ok\":true,\"heights\":[";
         for (size_t i = 0; i < heights.size(); ++i) {
             if (i) body += ",";

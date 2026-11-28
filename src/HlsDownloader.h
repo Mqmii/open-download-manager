@@ -110,7 +110,7 @@ private:
 
     void SaveMeta();
     bool LoadMeta();
-    std::string SegPath(uint64_t idx) const;
+    std::filesystem::path SegPath(uint64_t idx) const;
     /// Download the CURRENTLY PARSED playlist (segments_/key_/init_url_)
     /// into `track_file`. Workspace: <track>.hlsparts + <track>.hlsmeta.
     /// True only when the track concatenated completely; Stop/Fail saves the
@@ -135,8 +135,9 @@ private:
     std::atomic<bool> abort_{false};
     bool              resuming_ = false;
 
-    RequestContext req_ctx_;
-    curl_slist*    req_headers_ = nullptr;
+    RequestContext           req_ctx_;
+    curl_slist*              req_headers_ = nullptr;
+    std::vector<std::string> req_jar_lines_;  // pre-parsed cookie_jar lines
 
     std::string url_;            // original m3u8 URL
     std::string playlist_url_;   // resolved media playlist URL (current track)

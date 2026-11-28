@@ -492,6 +492,48 @@ int main() {
         }
     }
 
+    std::printf("HLS Stop() during slow playlist fetch aborts promptly and reports Stopped\n");
+    {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        if (ls != INVALID_SOCKET && bind(ls, (sockaddr*)&a, sizeof(a)) == 0 &&
+            listen(ls, 4) == 0) {
+            int alen = sizeof(a);
+            getsockname(ls, (sockaddr*)&a, &alen);
+            const uint16_t port = ntohs(a.sin_port);
+            std::atomic<bool> done_srv{false};
+            std::thread srv([&] {
+                SOCKET c = accept(ls, nullptr, nullptr);
+                if (c != INVALID_SOCKET) {
+                    // Hold the socket open without answering (simulates hung CDN).
+                    for (int i = 0; i < 60 && !done_srv.load(); ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    closesocket(c);
+                }
+                closesocket(ls);
+            });
+
+            odm::HlsDownloader hls;
+            const auto t0 = std::chrono::steady_clock::now();
+            hls.Start("http://127.0.0.1:" + std::to_string(port) + "/slow.m3u8",
+                      "ss_hls_slow.ts", "hls-slow");
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            hls.Stop();
+            const odm::DownloadResult r = hls.WaitForCompletion();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            done_srv.store(true);
+            srv.join();
+
+            Check("HLS aborted during playlist fetch reports Stopped",
+                  r.status == odm::DownloadStatus::Stopped);
+            Check("  and does not wait for the 30s playlist timeout", ms < 2000);
+        }
+    }
+
     curl_global_cleanup();
     WSACleanup();
     std::printf("\n%s (%d failing checks)\n",

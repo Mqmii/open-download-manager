@@ -7,7 +7,7 @@ namespace odm {
 namespace fs = std::filesystem;
 
 fs::path TrackIdPath(const fs::path& track_file) {
-    return track_file.string() + ".id";
+    return fs::u8path(track_file.u8string() + ".id");
 }
 
 void WriteTrackId(const fs::path& track_file, uint64_t playlist_hash) {
@@ -19,11 +19,13 @@ void WriteTrackId(const fs::path& track_file, uint64_t playlist_hash) {
 
 bool TrackDone(const fs::path& track_file, uint64_t playlist_hash) {
     std::error_code ec;
-    if (!fs::exists(track_file, ec) || fs::file_size(track_file, ec) == 0)
+    if (!fs::exists(track_file, ec) || ec || fs::file_size(track_file, ec) == 0 || ec)
         return false;
     // A workspace beside the file means the track was still being built.
-    if (fs::exists(track_file.string() + ".hlsmeta", ec)) return false;
-    if (fs::exists(track_file.string() + ".hlsparts", ec)) return false;
+    const std::string base = track_file.u8string();
+    if (fs::exists(fs::u8path(base + ".hlsmeta"), ec)) return false;
+    if (fs::exists(fs::u8path(base + ".hlsparts"), ec)) return false;
+    if (fs::exists(fs::u8path(base + ".odmprog"), ec)) return false;
 
     std::ifstream in(TrackIdPath(track_file), std::ios::binary);
     if (!in) return false;

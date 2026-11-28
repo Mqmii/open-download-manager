@@ -222,6 +222,9 @@ void YtDlpDownloader::Run(std::string page_url, std::string output_path,
                 }
                 res.status = DownloadStatus::Completed;
             } else {
+                // Remove any partial half-muxed output before falling back to
+                // the single-format yt-dlp --continue download.
+                fs::remove(fs::u8path(output_path), ec);
                 err = "Failed to mux audio and video: " + mux_err;
                 ok = false;
             }

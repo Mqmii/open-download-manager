@@ -41,7 +41,8 @@ enum class Manners {
     Ignore,      // always 200 + the whole body, Range never honored
     NoLength,    // 200 without Content-Length (streamed until EOF)
     LieOnProbe,  // 206 for the probe's "0-0", then 200 + whole body
-    Overrun      // 206, but the window is WIDER than the one asked for
+    Overrun,     // 206, but the window is WIDER than the one asked for
+    RedirectHtml // 302 with an HTML body redirecting to the actual 206 file
 };
 
 // The byte the Overrun server pads with. The real body is `i % 251`, so 0xFF
@@ -113,6 +114,21 @@ private:
         ++served_;
         const bool head = req.rfind("HEAD ", 0) == 0;
 
+        if (manners_ == Manners::RedirectHtml &&
+            req.find(" /file.bin ") != std::string::npos) {
+            const std::string html = "<html><body>Moved to /real.bin</body></html>";
+            std::string r = "HTTP/1.1 302 Found\r\n"
+                            "Location: /real.bin\r\n"
+                            "Content-Type: text/html\r\n"
+                            "Content-Length: " + std::to_string(html.size()) + "\r\n"
+                            "Connection: close\r\n\r\n";
+            if (!head) r += html;
+            send(c, r.data(), (int)r.size(), 0);
+            shutdown(c, SD_SEND);
+            closesocket(c);
+            return;
+        }
+
         std::string low = req;
         for (char& ch : low) ch = (char)tolower((unsigned char)ch);
         long long from = 0, to = -1;
@@ -131,6 +147,7 @@ private:
         const bool probe = ranged && from == 0 && to == 0;
         bool honor = ranged &&
                      (manners_ == Manners::Honor ||
+                      manners_ == Manners::RedirectHtml ||
                       (manners_ == Manners::LieOnProbe && probe));
 
         if (manners_ == Manners::Overrun && ranged) honor = true;
@@ -439,6 +456,88 @@ int main() {
 
         Check("ClientHello carries http/1.1 ALPN extension",
               hello.find("http/1.1") != std::string::npos);
+    }
+
+    // 8. Large (>5 MB) multi-segment download: exercises 4 MB aligned flushes,
+    //    shared OS handle, and verifies the NTFS SPARSE attribute is cleared
+    //    once all chunks are written.
+    {
+        std::printf("multi-MB aligned chunked download clears NTFS sparse attribute\n");
+        constexpr size_t kLarge = 5 * 1024 * 1024 + 137;
+        Server srv(Manners::Honor, kLarge);
+        if (!srv.Start()) { std::printf("  [FAIL] no socket\n"); return 1; }
+        const std::string out = "rh_large_sparse.bin";
+        Cleanup(out);
+
+        odm::Downloader dl;
+        dl.SetPartCount(4);
+        dl.Start(srv.Url(), out, "t8");
+        const odm::DownloadResult r = dl.WaitForCompletion();
+
+        const DWORD attrs = GetFileAttributesA(out.c_str());
+        const bool not_sparse = (attrs != INVALID_FILE_ATTRIBUTES) &&
+                                ((attrs & FILE_ATTRIBUTE_SPARSE_FILE) == 0);
+        Check("download reports Completed",
+              r.status == odm::DownloadStatus::Completed);
+        Check("file is byte-for-byte correct across 4 MB flush boundaries",
+              FileMatches(out, srv.Body()));
+        Check("completed file no longer carries FILE_ATTRIBUTE_SPARSE_FILE",
+              not_sparse);
+        Cleanup(out);
+        srv.Stop();
+    }
+
+    // 9. UTF-8 / non-ASCII (Turkish) filename round-trip.
+    {
+        std::printf("UTF-8 non-ASCII output filename\n");
+        Server srv(Manners::Honor, kBig);
+        if (!srv.Start()) { std::printf("  [FAIL] no socket\n"); return 1; }
+        const std::string out = "rh_\xC5\x9F\xC4\x9F\xC3\xBC\xC3\xB6\xC3\xA7\xC4\xB1.bin";
+        const std::filesystem::path u8p = std::filesystem::u8path(out);
+        std::error_code ec;
+        std::filesystem::remove(u8p, ec);
+        std::filesystem::remove(std::filesystem::u8path(out + ".odmprog"), ec);
+
+        odm::Downloader dl;
+        dl.Start(srv.Url(), out, "t9");
+        const odm::DownloadResult r = dl.WaitForCompletion();
+
+        bool match = false;
+        {
+            std::ifstream f(u8p, std::ios::binary | std::ios::ate);
+            if (f && (size_t)f.tellg() == srv.Body().size()) {
+                f.seekg(0);
+                std::vector<char> got(srv.Body().size());
+                f.read(got.data(), (std::streamsize)got.size());
+                match = std::equal(got.begin(), got.end(), srv.Body().begin());
+            }
+        }
+        Check("UTF-8 download reports Completed",
+              r.status == odm::DownloadStatus::Completed);
+        Check("UTF-8 file exists at exact Unicode path and matches bytes", match);
+        std::filesystem::remove(u8p, ec);
+        std::filesystem::remove(std::filesystem::u8path(out + ".odmprog"), ec);
+        srv.Stop();
+    }
+
+    // 10. HTTP 302 redirect carrying an HTML body must not corrupt byte 0.
+    {
+        std::printf("302 redirect with HTML body does not corrupt payload\n");
+        Server srv(Manners::RedirectHtml, kBig);
+        if (!srv.Start()) { std::printf("  [FAIL] no socket\n"); return 1; }
+        const std::string out = "rh_redir_html.bin";
+        Cleanup(out);
+
+        odm::Downloader dl;
+        dl.Start(srv.Url(), out, "t10");
+        const odm::DownloadResult r = dl.WaitForCompletion();
+
+        Check("redirected download reports Completed",
+              r.status == odm::DownloadStatus::Completed);
+        Check("file matches target bytes without HTML prefix",
+              FileMatches(out, srv.Body()));
+        Cleanup(out);
+        srv.Stop();
     }
 
     curl_global_cleanup();

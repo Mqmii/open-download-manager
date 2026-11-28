@@ -264,7 +264,42 @@ int main() {
               elapsed_ms < 1000);
     }
 
-    server.Stop();
+    std::printf("concurrency cap returns 503 instead of head-of-line blocking, and Stop() is prompt\n");
+    {
+        std::vector<SOCKET> stalled;
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(kPort);
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        for (int i = 0; i < 8; ++i) {
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s != INVALID_SOCKET && connect(s, (sockaddr*)&a, sizeof(a)) == 0) {
+                const std::string partial = "GET /ping HTTP/1.1\r\n";
+                send(s, partial.data(), (int)partial.size(), 0);
+                stalled.push_back(s);
+            } else if (s != INVALID_SOCKET) {
+                closesocket(s);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string ninth = Get("/ping", "127.0.0.1:" + port, ours);
+        const auto ninth_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        Check("9th connection while 8 are busy gets 503 immediately",
+              StatusOf(ninth) == 503 && ninth_ms < 1000);
+
+        const auto ts = std::chrono::steady_clock::now();
+        server.Stop();
+        const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - ts).count();
+        Check("BridgeServer::Stop() returns promptly even with stalled clients",
+              stop_ms < 1000);
+
+        for (SOCKET s : stalled) closesocket(s);
+    }
+
     WSACleanup();
     std::printf("\n%s (%d failing checks)\n",
                 g_failures ? "FAILED" : "ALL CHECKS PASSED", g_failures);

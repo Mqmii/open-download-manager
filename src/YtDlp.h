@@ -88,7 +88,8 @@ bool Resolve(const std::string& page_url, MediaInfo* out, int max_height = 0,
 /// The distinct video heights this page offers, best first (2160, 1440, ...),
 /// for the quality menu. Storyboards and audio-only rungs are left out, as are
 /// formats our engines cannot range-fetch. Blocking, like Resolve().
-bool ListHeights(const std::string& page_url, std::vector<int>* out);
+bool ListHeights(const std::string& page_url, std::vector<int>* out,
+                 const std::atomic<bool>* cancel = nullptr);
 
 /// Format selectors for the fallback engine, which fetches one track per run.
 /// Kept next to the one Resolve() uses so the two never drift apart.

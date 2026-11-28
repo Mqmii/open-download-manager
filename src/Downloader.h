@@ -141,6 +141,8 @@ void FinalizeCancelled(DownloadResult& res, bool cancelled);
 /// .vtrk track temps) pins the original path so partial downloads continue.
 std::string UniquifyPath(const std::string& path);
 
+struct FileWriter;
+
 class Downloader {
 public:
     using ProgressCallback = std::function<void(const ProgressInfo&)>;
@@ -286,10 +288,10 @@ private:
     // busy until the end, avoiding the multi-segment "tail" slowdown).
     void LaunchChunks(const std::string& url, uint64_t total);
     void WorkerThread(const std::string& url, int widx);
-    bool DownloadRange(CURL* curl, const std::string& url, std::fstream& out,
-                       std::vector<char>& write_buf, uint64_t off, uint64_t end,
-                       int attempts, std::string* err,
-                       std::atomic<uint64_t>* done_ctr);
+    bool DownloadRange(CURL* curl, const std::string& url,
+                       FileWriter& writer, std::vector<char>& write_buf,
+                       uint64_t off, uint64_t end, int attempts,
+                       std::string* err, std::atomic<uint64_t>* ui_done_ctr);
     uint64_t ChunkSize(uint64_t idx) const;
 
     // Per-thread curl worker (legacy single-segment path).
@@ -298,9 +300,10 @@ private:
     // Aggregate progress and drive the user callback at a steady rate.
     void ProgressLoop(uint64_t total);
 
-    // Pre-allocate the output file to `total` bytes (sparse) so each segment
-    // can write into it directly at its own offset.
-    void Preallocate(const std::string& path, uint64_t total);
+    // Pre-allocate the output file to `total` bytes (sparse on NTFS) so each
+    // segment can write into it directly at its own offset.
+    bool Preallocate(const std::string& path, uint64_t total,
+                     bool* out_sparse = nullptr);
 
     // Resume-state sidecar: a validated header + bitmap of completed chunks.
     // LoadProgress returns the bitmap only when the sidecar header matches the
@@ -325,9 +328,6 @@ private:
     // scoped against it, so it must be the one set on the handle.
     void ApplyRequestContext(CURL* curl, const std::string& url) const;
 
-    // Claim exclusive ownership of a chunk (exactly one worker wins).
-    bool ClaimChunk(uint64_t idx);
-
     int                   part_count_ = 8;
     uint64_t              threshold_ = 1 * 1024 * 1024; // 1 MB
     std::atomic<uint64_t> speed_limit_{0};              // bytes/sec across all connections (0 = off)
@@ -339,22 +339,22 @@ private:
     // UI via ProgressInfo::resuming.
     bool              resuming_ = false;
 
-    // Dynamic-chunk state. Work distribution is ODM-style STRIDED: worker w
-    // owns chunks w, w+N, w+2N... so the connections fill DIFFERENT regions
-    // of the file at once (the classic patchwork part-info strip); a worker
-    // whose stride runs dry steals any remaining pending chunk, which keeps
-    // the old shared-cursor "no slow tail" property.
+    // Dynamic-chunk state: workers pull chunks from `next_chunk_` in contiguous
+    // order so active connections stay within a tight sliding LBA window.
     bool                  chunked_mode_ = false;
     uint64_t              total_ = 0;       // total bytes (0 = streaming)
     uint64_t              chunk_size_ = 0;
     uint64_t              total_chunks_ = 0;
+    std::atomic<uint64_t> next_chunk_{0};   // O(1) contiguous chunk cursor
     std::atomic<uint64_t> chunks_left_{0};  // chunks not yet completed
     std::atomic<uint64_t> downloaded_{0};   // total bytes written (completed chunks)
     std::atomic<uint64_t> live_bytes_{0};   // real-time bytes (in-flight + completed)
     std::atomic<int>      active_workers_{0};
     std::atomic<bool>     any_failed_{false};
     std::unique_ptr<std::atomic<uint8_t>[]> completed_; // per-chunk done flags
-    std::unique_ptr<std::atomic<uint8_t>[]> claimed_;   // per-chunk claim flags
+    std::unique_ptr<FileWriter> chunk_writer_;          // single shared OS handle
+    std::mutex            write_mtx_;                   // serializes 4 MB flushes
+    bool                  file_is_sparse_ = false;      // clear NTFS sparse attr on finish
     std::vector<std::thread> workers_;
     std::string           fail_reason_;
 

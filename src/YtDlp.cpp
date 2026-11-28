@@ -473,7 +473,8 @@ bool Resolve(const std::string& page_url, MediaInfo* out, int max_height,
 
 // --- quality list -----------------------------------------------------------
 
-bool ListHeights(const std::string& page_url, std::vector<int>* out) {
+bool ListHeights(const std::string& page_url, std::vector<int>* out,
+                 const std::atomic<bool>* cancel) {
     if (!out) return false;
     out->clear();
     const std::string url = NormalizePageUrl(page_url);
@@ -493,7 +494,7 @@ bool ListHeights(const std::string& page_url, std::vector<int>* out) {
     std::string json;
     Run(args, [&](const std::string& line) {
         if (!line.empty() && line[0] == '[') json = line;
-    }, nullptr);
+    }, cancel);
     if (json.empty()) return false;
 
     std::vector<int> heights;

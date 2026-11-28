@@ -253,7 +253,9 @@ function updateDiskWidget() {
 
   let info;
   try {
-    const raw = GetDiskSpace();
+    const targetPath = (typeof optionsCache === 'object' && optionsCache && optionsCache.downloadPath)
+      ? optionsCache.downloadPath : '';
+    const raw = GetDiskSpace(targetPath);
     if (!raw || raw === '{}') return;
     info = JSON.parse(raw);
   } catch (e) {
@@ -381,11 +383,17 @@ function scheduleRetry(dl) {
   const delay = getRetryDelay(dl._retryCount || 0);
   const retryAt = Date.now() + delay;
 
-  // Countdown interval updates timeLeft every second
+  // Countdown interval updates timeLeft every second without rebuilding the
+  // entire table (which would clear _activeRowCache for live downloads).
   dl._retryCountdown = setInterval(() => {
     const remaining = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
     dl.timeLeft = 'Retry in ' + remaining + 's...';
-    if (!patchActiveRow(dl)) renderTable();
+    if (!patchActiveRow(dl)) {
+      const tr = (typeof el !== 'undefined' && el && el.tableBody)
+        ? el.tableBody.querySelector(`tr[data-id="${dl.id}"]`) : null;
+      if (tr && tr.children[4]) tr.children[4].textContent = dl.timeLeft;
+      else renderTable();
+    }
     if (remaining <= 0) clearInterval(dl._retryCountdown);
   }, 1000);
 
@@ -1328,8 +1336,10 @@ function saveOptions() {
 
   localStorage.setItem('odm_options', JSON.stringify(optionsCache));
 
-  // Push settings to native engine if available
+  // Push settings to native engine if available and refresh disk gauge for any
+  // changed download drive.
   applyOptionsToNative();
+  updateDiskWidget();
 
   // If the simultaneous limit was raised while rows are waiting in the queue,
   // promote them immediately.
@@ -2057,13 +2067,20 @@ async function handleContextMenuAction(action) {
       break;
     }
     case 'redownload':
+      cancelRetry(selected);
+      selected._retryCount = 0;
+      selected._speedBps = 0;
       selected.pct = 0;
       selected.downloaded = '0 B';
-      selected.status = 'downloading';
+      selected.speed = '';
+      selected.hashStatus = '';
+      selected.actualHash = '';
+      selected.hashAlgo = '';
       selected.timeLeft = 'Connecting...';
+      requestStart(selected);
       saveData();
       renderTable();
-      requestStart(selected);
+      updateToolbarState();
       break;
     case 'resume':
       if (resumeDownload(selected)) {
@@ -2333,8 +2350,12 @@ function purgePartial(path) {
 function deleteRows(targets, fromDisk) {
   if (!targets || targets.length === 0) return;
 
-  // Take any deleted row out of the queue so its turn never comes up.
-  targets.forEach(dl => dequeue(dl.id));
+  // Cancel any pending auto-retry timers and take deleted rows out of the queue
+  // so a deleted row can never silently resurrect in the background.
+  targets.forEach(dl => {
+    cancelRetry(dl);
+    dequeue(dl.id);
+  });
 
   // An unfinished download leaves a partial file and its resume sidecars on
   // disk. Once the row is gone nothing can ever continue them, so they are
@@ -2461,10 +2482,10 @@ function simulateMockDownload(id) {
 }
 
 function formatBytes(bytes) {
-  if (bytes === 0) return '0 B';
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const k = 1024;
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const i = Math.max(0, Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k))));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
@@ -2484,8 +2505,10 @@ window.UI = {
     // misfire more often, not less.
     const dl = id ? downloads.find(d => d.id === id) : null;
 
-    if (dl) {
-      if (dl.status !== 'downloading') dl.status = 'downloading';
+    // Ignore stale in-flight progress ticks for a row that has already been
+    // paused, stopped, queued, or finished — otherwise a tick queued before
+    // Pause flips the row back to "downloading".
+    if (dl && dl.status === 'downloading') {
       dl.pct = pct;
       dl.downloaded = downloaded;
       dl.total = total;
@@ -2576,6 +2599,12 @@ window.UI = {
           showStatusToast('Download completed successfully.');
         }
       } else if (kind === 'stopped') {
+        // If the user paused and immediately re-queued this row before the
+        // old run's stop event landed, do not clobber the queued state.
+        if (dl.status === 'queued') {
+          updateTotalSpeed();
+          return;
+        }
         dl.status = 'stopped';
         dl.timeLeft = '--';
         dl.speed = '';

@@ -126,11 +126,13 @@ private:
     void HandleClient(uintptr_t client);
 
     struct ClientSlot {
-        std::thread       th;
-        std::atomic<bool> done{false};
+        std::thread            th;
+        std::atomic<uintptr_t> sock{static_cast<uintptr_t>(~0ull)};
+        std::atomic<bool>      done{false};
     };
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> stop_flag_{false};
     uintptr_t  listen_sock_ = static_cast<uintptr_t>(~0ull); // SOCKET
     std::thread thread_;
     std::vector<std::unique_ptr<ClientSlot>> client_slots_;
