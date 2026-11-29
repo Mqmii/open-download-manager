@@ -36,6 +36,12 @@ web page and rendered by [Ultralight](https://ultralig.ht).
   re-encoded.
 - **Nothing is lost on hand-off.** The extension only cancels Chrome's own
   download *after* the app confirms it accepted the job.
+- **One-click in-app updates.** Checks GitHub releases once a day, downloads
+  and SHA-256 verifies the package in-app, restarts cleanly, and lets the
+  bundled Chrome extension reload itself automatically.
+- **Concurrent jobs, checksums & per-site toggles.** Run several downloads at
+  once with per-job pause, verify MD5/SHA-1/SHA-256/SHA-512 hashes, and toggle
+  download capture or the video panel per site from the extension popup.
 
 ---
 
@@ -56,37 +62,7 @@ fixed `key`, which pins the id everywhere, and `kExtensionId` in
 and change the two together** — the `extension_identity` test fails if they
 drift apart.
 
-```
-┌──────────────────────── Chrome ────────────────────────┐
-│                                                        │
-│  downloads.onDeterminingFilename ──┐                   │
-│  (a normal browser download)       │                   │
-│                                    ├──► background.js  │
-│  webRequest media sniffer ─────────┤   (service worker)│
-│  (mp4 / m3u8 / DASH rungs)         │         │         │
-│                                    │         │         │
-│  content.js  ── floating panel ────┘         │         │
-│  over the video on screen                    │         │
-│                                              │         │
-│  mse_probe.js (page world)                   │         │
-│  binds the playing <video> to its real URLs  │         │
-└──────────────────────────────────────────────┼─────────┘
-                                               │
-                       POST /add  +  X-ODM-Token, cookies,
-                       referrer, User-Agent, suggested name
-                                               │
-                                               ▼
-┌──────────────────────────── ODM ───────────────────────┐
-│  BridgeServer ──► Add-URL dialog, prefilled             │
-│                        │                                │
-│                        ▼        route by job type       │
-│         Downloader ── HlsDownloader ── DashDownloader   │
-│         (plain HTTP)   (m3u8/CMAF)     (paired tracks)  │
-│                        └────────┬──────────┘            │
-│                                 ▼                       │
-│                          Muxer (libavformat)            │
-└─────────────────────────────────────────────────────────┘
-```
+![ODM Architecture](docs/architecture.svg)
 
 **Two ways a download reaches the app.** A normal browser download is
 intercepted before Chrome writes anything to disk and handed over with the
@@ -207,6 +183,7 @@ src/
   YtDlpDownloader.{h,cpp} fallback engine for videos with no plain media URL
   Muxer.{h,cpp}         libavformat stream-copy remux into one .mp4
   Checksum.{h,cpp}      MD5, SHA-1, SHA-256, and SHA-512 verification (Windows CNG)
+  UpdateCheck.{h,cpp}   GitHub release check + SHA-256 verified in-app updater
   BridgeServer.{h,cpp}  loopback HTTP bridge (WinSock)
 assets/                 the interface: index.html, app.css, app.js
 extension/              Chrome extension (Manifest V3)

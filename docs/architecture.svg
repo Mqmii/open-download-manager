@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 560" width="860" height="560" role="img" aria-label="ODM Chrome Extension and Desktop App Architecture">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#13141c"/>
+      <stop offset="100%" stop-color="#0e0f15"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6a5cff"/>
+      <stop offset="100%" stop-color="#8f83ff"/>
+    </linearGradient>
+    <marker id="arrowAccent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8f83ff"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6d728a"/>
+    </marker>
+    <style>
+      .sans { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, Arial, sans-serif; }
+      .mono { font-family: "Cascadia Code", Consolas, "SFMono-Regular", Menlo, monospace; }
+      .section-title { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; fill: #9aa0bd; }
+      .node-title { font-size: 13px; font-weight: 600; fill: #eef0f8; }
+      .node-sub { font-size: 11px; fill: #8f95b2; }
+      .bridge-label { font-size: 11.5px; font-weight: 600; fill: #c6c0ff; }
+      .bridge-sub { font-size: 11px; fill: #8f95b2; }
+      .badge-text { font-size: 10.5px; font-weight: 600; fill: #d7d2ff; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="1" y="1" width="858" height="558" rx="16" fill="url(#bgGrad)" stroke="#262938" stroke-width="1.5"/>
+
+  <!-- ==================== CHROME CONTAINER ==================== -->
+  <rect x="28" y="24" width="804" height="218" rx="12" fill="#171924" stroke="#2c3044" stroke-width="1.2"/>
+  <rect x="44" y="36" width="154" height="22" rx="11" fill="#23223a" stroke="#423d7a" stroke-width="1"/>
+  <text x="121" y="51" text-anchor="middle" class="sans badge-text">CHROME EXTENSION · MV3</text>
+
+  <!-- Left column nodes in Chrome -->
+  <g>
+    <rect x="44" y="70" width="330" height="36" rx="8" fill="#1e2130" stroke="#31364d"/>
+    <text x="58" y="86" class="mono node-title">downloads.onDeterminingFilename</text>
+    <text x="58" y="100" class="sans node-sub">Intercepts normal browser downloads before disk write</text>
+
+    <rect x="44" y="114" width="330" height="36" rx="8" fill="#1e2130" stroke="#31364d"/>
+    <text x="58" y="130" class="mono node-title">webRequest media sniffer</text>
+    <text x="58" y="144" class="sans node-sub">Captures mp4, m3u8/HLS, YouTube, Vimeo &amp; Meta DASH</text>
+
+    <rect x="44" y="158" width="330" height="36" rx="8" fill="#1e2130" stroke="#31364d"/>
+    <text x="58" y="174" class="mono node-title">content.js — floating video panel</text>
+    <text x="58" y="188" class="sans node-sub">Shadow DOM overlay pinned to the foreground video</text>
+
+    <rect x="44" y="200" width="330" height="32" rx="8" fill="#1b1d2b" stroke="#2e3348" stroke-dasharray="4 3"/>
+    <text x="58" y="215" class="mono node-title" style="font-size:12px;">mse_probe.js</text>
+    <text x="150" y="215" class="sans node-sub">(page world · binds MSE &lt;video&gt; to CDN URLs)</text>
+  </g>
+
+  <!-- Connectors from left Chrome nodes to background.js -->
+  <path d="M 374 88 L 430 88 L 430 132 L 500 132" fill="none" stroke="#6d728a" stroke-width="1.5" marker-end="url(#arrowMuted)"/>
+  <path d="M 374 132 L 500 132" fill="none" stroke="#6d728a" stroke-width="1.5" marker-end="url(#arrowMuted)"/>
+  <path d="M 374 176 L 430 176 L 430 132" fill="none" stroke="#6d728a" stroke-width="1.5"/>
+  <path d="M 374 216 L 402 216 L 402 176 L 376 176" fill="none" stroke="#5a5f78" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrowMuted)"/>
+
+  <!-- background.js node -->
+  <rect x="506" y="96" width="308" height="78" rx="10" fill="#212138" stroke="#5b52c7" stroke-width="1.4"/>
+  <text x="660" y="124" text-anchor="middle" class="mono node-title" style="font-size:14px;">background.js</text>
+  <text x="660" y="143" text-anchor="middle" class="sans node-sub">Service worker · per-tab media cache</text>
+  <text x="660" y="159" text-anchor="middle" class="sans node-sub">Scoped cookies, headers &amp; bridge auth</text>
+
+  <!-- ==================== LOOPBACK BRIDGE CONNECTOR ==================== -->
+  <line x1="660" y1="174" x2="660" y2="306" stroke="url(#accentGrad)" stroke-width="2.2" marker-end="url(#arrowAccent)"/>
+  <rect x="330" y="254" width="318" height="44" rx="8" fill="#18172b" stroke="#423d7a" stroke-width="1.1"/>
+  <text x="489" y="272" text-anchor="middle" class="mono bridge-label">POST /add · 127.0.0.1:47923</text>
+  <text x="489" y="288" text-anchor="middle" class="sans bridge-sub">X-ODM-Token, scoped cookies, referrer, UA, filename</text>
+
+  <!-- ==================== ODM DESKTOP APP CONTAINER ==================== -->
+  <rect x="28" y="310" width="804" height="226" rx="12" fill="#171924" stroke="#2c3044" stroke-width="1.2"/>
+  <rect x="44" y="322" width="188" height="22" rx="11" fill="#23223a" stroke="#423d7a" stroke-width="1"/>
+  <text x="138" y="337" text-anchor="middle" class="sans badge-text">ODM DESKTOP APP · C++17</text>
+
+  <!-- BridgeServer & Add-URL Dialog -->
+  <rect x="518" y="322" width="284" height="44" rx="8" fill="#1e2130" stroke="#5b52c7" stroke-width="1.2"/>
+  <text x="660" y="341" text-anchor="middle" class="mono node-title">BridgeServer</text>
+  <text x="660" y="356" text-anchor="middle" class="sans node-sub">WinSock loopback · Host &amp; Origin gated</text>
+
+  <line x1="518" y1="344" x2="460" y2="344" stroke="#8f83ff" stroke-width="1.6" marker-end="url(#arrowAccent)"/>
+
+  <rect x="256" y="322" width="198" height="44" rx="8" fill="#1e2130" stroke="#31364d"/>
+  <text x="355" y="341" text-anchor="middle" class="sans node-title">Add-URL Dialog</text>
+  <text x="355" y="356" text-anchor="middle" class="sans node-sub">Prefilled UI · route by job type</text>
+
+  <!-- Fan-out to download engines -->
+  <path d="M 355 366 L 355 384" fill="none" stroke="#6d728a" stroke-width="1.5"/>
+  <path d="M 136 384 L 724 384" fill="none" stroke="#6d728a" stroke-width="1.5"/>
+  <line x1="136" y1="384" x2="136" y2="400" stroke="#6d728a" stroke-width="1.5" marker-end="url(#arrowMuted)"/>
+  <line x1="332" y1="384" x2="332" y2="400" stroke="#6d728a" stroke-width="1.5" marker-end="url(#arrowMuted)"/>
+  <line x1="528" y1="384" x2="528" y2="400" stroke="#6d728a" stroke-width="1.5" marker-end="url(#arrowMuted)"/>
+  <line x1="724" y1="384" x2="724" y2="400" stroke="#6d728a" stroke-width="1.5" marker-end="url(#arrowMuted)"/>
+
+  <!-- 4 Engine boxes -->
+  <rect x="44" y="406" width="184" height="48" rx="8" fill="#1e2130" stroke="#31364d"/>
+  <text x="136" y="427" text-anchor="middle" class="mono node-title">Downloader</text>
+  <text x="136" y="443" text-anchor="middle" class="sans node-sub">Multi-segment HTTP</text>
+
+  <rect x="240" y="406" width="184" height="48" rx="8" fill="#1e2130" stroke="#31364d"/>
+  <text x="332" y="427" text-anchor="middle" class="mono node-title">HlsDownloader</text>
+  <text x="332" y="443" text-anchor="middle" class="sans node-sub">m3u8 / CMAF / AES-128</text>
+
+  <rect x="436" y="406" width="184" height="48" rx="8" fill="#1e2130" stroke="#31364d"/>
+  <text x="528" y="427" text-anchor="middle" class="mono node-title">DashDownloader</text>
+  <text x="528" y="443" text-anchor="middle" class="sans node-sub">Paired video + audio</text>
+
+  <rect x="632" y="406" width="184" height="48" rx="8" fill="#1e2130" stroke="#31364d"/>
+  <text x="724" y="427" text-anchor="middle" class="mono node-title">YtDlpDownloader</text>
+  <text x="724" y="443" text-anchor="middle" class="sans node-sub">YouTube / Vimeo fallback</text>
+
+  <!-- HLS + DASH -> Muxer -->
+  <path d="M 332 454 L 332 468 L 528 468 L 528 454" fill="none" stroke="#6d728a" stroke-width="1.5"/>
+  <line x1="430" y1="468" x2="430" y2="480" stroke="#8f83ff" stroke-width="1.6" marker-end="url(#arrowAccent)"/>
+
+  <rect x="290" y="486" width="280" height="38" rx="8" fill="#212138" stroke="#5b52c7" stroke-width="1.2"/>
+  <text x="430" y="509" text-anchor="middle" class="mono node-title">Muxer <tspan class="sans node-sub">(libavformat · lossless remux)</tspan></text>
+</svg>
