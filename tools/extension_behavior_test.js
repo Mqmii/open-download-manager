@@ -768,6 +768,73 @@ async function testExtensionAutoReloadOnNewerVersion() {
         reloadCount === 2, 'reloadCount=' + reloadCount);
 }
 
+async function testMpdEnrichmentAndHandoff() {
+  console.log('background.js: generic .mpd enrichment (resolution, DRM/live flags) and mpd hand-off');
+  const posted = [];
+  const clearMpd = '<MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><Representation id="1" width="1920" height="1080" bandwidth="5000000"/></AdaptationSet></Period></MPD>';
+  const drmMpd = '<MPD type="static"><Period><AdaptationSet mimeType="video/mp4"><ContentProtection value="cenc"/><Representation id="1" width="1280" height="720" bandwidth="2000000"/></AdaptationSet></Period></MPD>';
+  const env = makeBackgroundEnv({
+    localStore: { odmToken: 'tok-1' },
+    fetch: async (url, init) => {
+      if (url.endsWith('/ping')) return { ok: true, status: 200, json: async () => ({ token: 'tok-1' }) };
+      if (url.endsWith('/add')) {
+        posted.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url.endsWith('/clear.mpd')) return { ok: true, status: 200, text: async () => clearMpd };
+      if (url.endsWith('/drm.mpd')) return { ok: true, status: 200, text: async () => drmMpd };
+      return { ok: false, status: 404 };
+    }
+  });
+  await sleep(20);
+
+  env.listeners.headersReceived[0]({
+    tabId: 55, frameId: 0, method: 'GET', statusCode: 200, type: 'xmlhttprequest',
+    url: 'https://cdn.example.com/vod/clear.mpd',
+    responseHeaders: [{ name: 'Content-Type', value: 'application/dash+xml' }]
+  });
+  // DASH .m4v/.m4a chunks under the manifest directory must be suppressed.
+  env.listeners.headersReceived[0]({
+    tabId: 55, frameId: 0, method: 'GET', statusCode: 200, type: 'xmlhttprequest',
+    url: 'https://cdn.example.com/vod/v1080/chunk_1.m4v',
+    responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }, { name: 'Content-Length', value: '500000' }]
+  });
+  env.listeners.headersReceived[0]({
+    tabId: 55, frameId: 0, method: 'GET', statusCode: 200, type: 'xmlhttprequest',
+    url: 'https://cdn.example.com/vod/a128/chunk_1.m4a',
+    responseHeaders: [{ name: 'Content-Type', value: 'audio/mp4' }, { name: 'Content-Length', value: '32000' }]
+  });
+  env.listeners.headersReceived[0]({
+    tabId: 55, frameId: 0, method: 'GET', statusCode: 200, type: 'xmlhttprequest',
+    url: 'https://cdn.example.com/drm/drm.mpd',
+    responseHeaders: [{ name: 'Content-Type', value: 'application/dash+xml' }]
+  });
+  await sleep(40);
+
+  const items = await env.ctx.getTabMedia(55);
+  const clearIt = items.find(i => i.url.endsWith('/clear.mpd'));
+  const drmIt = items.find(i => i.url.endsWith('/drm.mpd'));
+  check('clear .mpd is flagged isMpd=true with best resolution 1080p and drm!=true',
+        clearIt && clearIt.isMpd === true && clearIt.res === '1080p' && !clearIt.drm && !clearIt.live,
+        JSON.stringify(clearIt));
+  check('DASH .m4v/.m4a chunks under manifest directory do not flood the tab list',
+        items.length === 2, 'count=' + items.length);
+  check('DRM .mpd is flagged drm=true',
+        drmIt && drmIt.isMpd === true && drmIt.drm === true,
+        JSON.stringify(drmIt));
+
+  const ok = await env.ctx.handleMediaDownload(
+    { url: 'https://cdn.example.com/clear.mpd', kind: 'dash', ext: 'mpd', title: 'Dash Demo' },
+    { url: 'https://example.com/watch', tab: { url: 'https://example.com/watch' } }
+  );
+  const p = posted[0];
+  check('generic .mpd hands off with type="mpd" and .mp4 filename',
+        ok === true && p && p.type === 'mpd' && p.filename === 'Dash Demo.mp4',
+        JSON.stringify(p));
+
+  env.ctx.clearTabMedia(55, true);
+}
+
 (async () => {
   await testColdStartDownloadAndErase();
   await testWakeupMenusAndAlarm();
@@ -779,6 +846,7 @@ async function testExtensionAutoReloadOnNewerVersion() {
   await testContentIdleAndPopupPrune();
   await testContentModalVideoHitTest();
   await testExtensionAutoReloadOnNewerVersion();
+  await testMpdEnrichmentAndHandoff();
 
   console.log(`\n${failures ? 'FAILED' : 'ALL CHECKS PASSED'} (${failures} failing checks)`);
   process.exit(failures ? 1 : 0);

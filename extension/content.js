@@ -37,8 +37,9 @@
   const canDownload = it => !!it && (DL_KINDS.has(it.kind) ||
                                      it.kind === 'youtube' ||
                                      it.kind === 'vimeo' ||
-                                     (it.kind === 'dash' && it.paired));
-  const KIND_TAGS = { dash: 'DASH · coming soon' };
+                                     (it.kind === 'dash' &&
+                                      (it.paired || (it.isMpd && !it.drm && !it.live))));
+  const KIND_TAGS = { dash: 'DASH' };
   // Nicer display names than raw extensions for stream types.
   const KIND_LABEL = { hls: 'HLS', dash: 'DASH', youtube: 'YT', vimeo: 'Vimeo' };
 
@@ -748,7 +749,7 @@
     // audio-only responses (ads, the sound of a preview) that the sniffer
     // files as plain audio, and those were ranking above the video itself —
     // the panel offered a 6 KB MP3 as the headline choice for a 45 MB video.
-    const PRIO = { youtube: 4, vimeo: 4, hls: 3, video: 2, audio: 1 };
+    const PRIO = { youtube: 4, vimeo: 4, hls: 3, dash: 3, video: 2, audio: 1 };
     const prio = it => (PRIO[it.kind] || 0) - (it.trackOf ? 1.5 : 0);
     return items.slice().sort((a, b) =>
       (canDownload(b) - canDownload(a)) ||
@@ -839,12 +840,21 @@
       } else if (it.kind === 'dash' && it.paired) {
         // Size is the sum of both rungs, measured by HEAD in the worker.
         meta.textContent = (it.size ? fmtSize(it.size) + ' · ' : '') + 'video + audio';
+      } else if (it.kind === 'dash' && it.isMpd) {
+        meta.textContent = (it.res ? it.res + ' · ' : '') + 'video + audio';
       } else {
         meta.textContent = it.size ? fmtSize(it.size) : (dl ? 'size unknown' : '');
       }
       row.append(ext, meta);
       // CMAF track files download fine but are incomplete — say so.
-      let tag = (it.kind === 'dash' && it.paired) ? null : KIND_TAGS[it.kind];
+      let tag = null;
+      if (it.kind === 'dash') {
+        if (it.drm) tag = 'DRM protected';
+        else if (it.live) tag = 'live stream';
+        else if (!it.paired && !it.isMpd) tag = KIND_TAGS.dash;
+      } else {
+        tag = KIND_TAGS[it.kind];
+      }
       if (!tag && it.trackOf)
         tag = it.trackOf === 'audio' ? 'audio only' : 'video only (silent)';
       if (tag) {
@@ -917,6 +927,8 @@
     // not the video's. Resolution is the honest, useful bit of info.
     if (it.kind === 'hls')
       return '(HLS' + (it.res ? ' · ' + it.res : '') + ')';
+    if (it.kind === 'dash' && it.isMpd)
+      return '(DASH' + (it.res ? ' · ' + it.res : '') + ')';
     // Same reasoning: the byte count of one sniffed googlevideo chunk says
     // nothing about the video the app is going to fetch.
     if (it.kind === 'youtube') return '(YouTube)';

@@ -7,6 +7,7 @@
 
 #include "Checksum.h"
 #include "UpdateCheck.h"
+#include "MpdParser.h"
 #include "YtDlp.h"
 
 #include <Ultralight/ConsoleMessage.h>
@@ -1359,6 +1360,20 @@ void ODMApp::JS_StartDownload(const ultralight::JSObject&,
         return;
     }
 
+    auto is_mpd_url = [](const std::string& u) {
+        size_t q = u.find_first_of("?#");
+        std::string p = q == std::string::npos ? u : u.substr(0, q);
+        if (p.size() < 4) return false;
+        std::string tail = p.substr(p.size() - 4);
+        std::transform(tail.begin(), tail.end(), tail.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return tail == ".mpd";
+    };
+    if (job_type == "mpd" || (job_type.empty() && is_mpd_url(url))) {
+        StartMpdDownload(slot, url, out_path, id, std::move(req_ctx), suggested_name);
+        return;
+    }
+
     BeginDownload(std::move(slot), std::move(url), std::move(out_path),
                   std::move(id), std::move(req_ctx), std::move(suggested_name),
                   std::move(job_type), std::move(audio_url), max_height);
@@ -1647,6 +1662,216 @@ void ODMApp::StartYouTubeDownload(std::shared_ptr<JobSlot> slot,
             BeginDownload(s, info.video_url, out_path, id, ctx, name,
                           info.audio_url.empty() ? "" : "dash",
                           info.audio_url, max_height, page);
+        });
+    }).detach();
+}
+
+void ODMApp::StartMpdDownload(std::shared_ptr<JobSlot> slot,
+                              const std::string& mpd_url,
+                              const std::string& out_path,
+                              const std::string& id,
+                              RequestContext req_ctx,
+                              const std::string& suggested_name) {
+    PostJS("UI.onStatus('Reading DASH manifest...');");
+
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    slot->resolve_cancel = cancel;
+    std::weak_ptr<JobSlot> wslot = slot;
+
+    std::thread([this, mail = mail_, wslot, cancel, mpd_url,
+                 out_path, id, req_ctx, suggested_name] {
+        std::string xml, final_url, fetch_err;
+        const bool fetched = mpd::FetchManifest(
+            mpd_url, req_ctx, cancel.get(), &xml, &final_url, &fetch_err);
+        mpd::ParseResult parsed;
+        if (fetched) {
+            parsed = mpd::Parse(xml, final_url);
+        } else {
+            parsed.error = fetch_err;
+        }
+
+        mail->PostTask([this, wslot, cancel, mpd_url, out_path, id, req_ctx,
+                        suggested_name, fetched, parsed = std::move(parsed)]() mutable {
+            auto s = wslot.lock();
+            if (!s || s->suppress_callbacks.load()) return;
+            if (s->resolve_cancel == cancel) s->resolve_cancel.reset();
+            if (cancel->load()) {
+                std::ostringstream js;
+                js << "if (window.UI && UI.onComplete) UI.onComplete('"
+                   << EscapeJS(id) << "', 'stopped', '', '');";
+                PostJS(js.str());
+                auto it = jobs_.find(id);
+                if (it != jobs_.end() && it->second == s) jobs_.erase(it);
+                return;
+            }
+
+            // Pick a clean video filename (never leave ".mpd" on the output).
+            std::string name = suggested_name;
+            if (name.empty()) {
+                size_t slash = mpd_url.find_last_of('/');
+                name = (slash != std::string::npos) ? mpd_url.substr(slash + 1) : "video";
+                size_t q = name.find_first_of("?#");
+                if (q != std::string::npos) name = name.substr(0, q);
+                name = Downloader::SanitizeForPath(name);
+            }
+            if (name.size() >= 4) {
+                std::string tail = name.substr(name.size() - 4);
+                std::transform(tail.begin(), tail.end(), tail.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (tail == ".mpd") name.resize(name.size() - 4);
+            }
+            if (name.empty()) name = "video";
+
+            const bool webm_only = parsed.ok &&
+                parsed.video.mime.find("webm") != std::string::npos &&
+                (!parsed.has_audio || parsed.audio.mime.find("webm") != std::string::npos);
+            const std::string want_ext = webm_only ? ".webm" : ".mp4";
+            if (name.size() < want_ext.size() ||
+                _stricmp(name.c_str() + name.size() - want_ext.size(), want_ext.c_str()) != 0) {
+                name += want_ext;
+            }
+
+            if (parsed.is_drm || parsed.is_live) {
+                std::ostringstream js;
+                js << "if (window.UI && UI.onComplete) UI.onComplete('"
+                   << EscapeJS(id) << "', 'error', '', '"
+                   << EscapeJS(parsed.error) << "');";
+                PostJS(js.str());
+                auto it = jobs_.find(id);
+                if (it != jobs_.end() && it->second == s) jobs_.erase(it);
+                return;
+            }
+
+            if (!fetched || !parsed.ok) {
+                // Exotic/multi-period manifest (or server quirk): fall back to
+                // yt-dlp when bundled so the download still succeeds.
+                if (parsed.unsupported && ytdlp::Available()) {
+                    BeginDownload(s, mpd_url, out_path, id, req_ctx, name,
+                                  "ytdlp-direct", "", 0);
+                    return;
+                }
+                std::ostringstream js;
+                js << "if (window.UI && UI.onComplete) UI.onComplete('"
+                   << EscapeJS(id) << "', 'error', '', '"
+                   << EscapeJS(parsed.error.empty()
+                                   ? "Failed to parse DASH manifest."
+                                   : parsed.error) << "');";
+                PostJS(js.str());
+                auto it = jobs_.find(id);
+                if (it != jobs_.end() && it->second == s) jobs_.erase(it);
+                return;
+            }
+
+            // On-Demand single-file DASH (BaseURL / SegmentBase): hand off to
+            // DashDownloader so each track gets full multi-segment HTTP speed.
+            if (parsed.video.whole_file &&
+                (!parsed.has_audio || parsed.audio.whole_file)) {
+                BeginDownload(s, parsed.video.whole_url, out_path, id, req_ctx, name,
+                              parsed.has_audio ? "dash" : "",
+                              parsed.has_audio ? parsed.audio.whole_url : "",
+                              0, mpd_url);
+                return;
+            }
+
+            // Segmented DASH (SegmentTemplate / SegmentList): reuse HlsDownloader's
+            // parallel segment workers, resume sidecar, and lossless Muxer.
+            std::string target = out_path;
+            std::error_code ec;
+            if (target.empty()) {
+                std::string dl_folder = GetDownloadsFolder();
+                if (dl_folder.empty()) {
+                    PostJS("UI.onStatus('Could not resolve the OS Downloads folder.');");
+                    auto it = jobs_.find(id);
+                    if (it != jobs_.end() && it->second == s) jobs_.erase(it);
+                    return;
+                }
+                target = (fs::u8path(dl_folder) / "DownloadManager" / fs::u8path(name)).u8string();
+            } else {
+                const char back = target.back();
+                if (fs::is_directory(fs::u8path(target), ec) || back == '\\' || back == '/')
+                    target = (fs::u8path(target) / fs::u8path(name)).u8string();
+            }
+            fs::create_directories(fs::u8path(target).parent_path(), ec);
+            target = UniquifyPath(target);
+            s->out_path = target;
+
+            {
+                std::ostringstream js;
+                js << "if (window.UI && UI.onPath) UI.onPath('" << EscapeJS(id)
+                   << "', '" << EscapeJS(target) << "');";
+                PostJS(js.str());
+            }
+            PostJS("UI.onStatus('Downloading DASH stream...');");
+
+            auto to_spec = [&](const mpd::Track& tr, const std::string& suffix) {
+                HlsDownloader::TrackSpec spec;
+                spec.identity_url = mpd_url + "#" + suffix + ":" + tr.id;
+                spec.is_fmp4 = true;
+                if (tr.whole_file) {
+                    HlsDownloader::Segment seg;
+                    seg.url = tr.whole_url;
+                    spec.segments.push_back(std::move(seg));
+                } else {
+                    spec.init_url = tr.init_url;
+                    spec.init_off = tr.init_offset;
+                    spec.init_len = tr.init_length;
+                    spec.init_ranged = tr.init_ranged;
+                    spec.segments.reserve(tr.segments.size());
+                    for (size_t i = 0; i < tr.segments.size(); ++i) {
+                        HlsDownloader::Segment seg;
+                        seg.url = tr.segments[i].url;
+                        seg.seq = i;
+                        seg.ranged = tr.segments[i].ranged;
+                        seg.off = tr.segments[i].byte_offset;
+                        seg.len = tr.segments[i].byte_length;
+                        spec.segments.push_back(std::move(seg));
+                    }
+                }
+                return spec;
+            };
+
+            HlsDownloader::TrackSpec vspec = to_spec(parsed.video, "v");
+            HlsDownloader::TrackSpec aspec =
+                parsed.has_audio ? to_spec(parsed.audio, "a") : HlsDownloader::TrackSpec{};
+
+            auto on_prog = [this, wslot](const ProgressInfo& p) {
+                auto locked = wslot.lock();
+                if (!locked || locked->suppress_callbacks.load()) return;
+                OnProgress(p);
+            };
+            auto on_path = [mail = mail_, wslot](const std::string& jid,
+                                                 const std::string& path) {
+                mail->PostTask([mail, wslot, jid, path] {
+                    auto locked = wslot.lock();
+                    if (!locked || locked->suppress_callbacks.load()) return;
+                    locked->out_path = path;
+                    std::ostringstream js;
+                    js << "if (window.UI && UI.onPath) UI.onPath('"
+                       << EscapeJS(jid) << "', '" << EscapeJS(path) << "');";
+                    mail->PostJS(js.str());
+                });
+            };
+            auto on_done = [this, mail = mail_, wslot](const DownloadResult& r) {
+                mail->PostTask([this, wslot, r] {
+                    auto locked = wslot.lock();
+                    if (!locked || locked->suppress_callbacks.load()) return;
+                    OnComplete(r);
+                    locked->WaitForCompletion();
+                    auto it = jobs_.find(locked->id);
+                    if (it != jobs_.end() && it->second == locked)
+                        jobs_.erase(it);
+                    UpdateActiveSpeedLimits();
+                });
+            };
+
+            s->hls = std::make_unique<HlsDownloader>();
+            s->hls->SetPartCount(std::min(part_count_, 8));
+            s->hls->SetProgressCallback(on_prog);
+            s->hls->SetPathResolvedCallback(on_path);
+            s->hls->SetCompletionCallback(on_done);
+            s->hls->StartPreParsed(mpd_url, std::move(vspec), std::move(aspec),
+                                   target, id, req_ctx);
+            UpdateActiveSpeedLimits();
         });
     }).detach();
 }

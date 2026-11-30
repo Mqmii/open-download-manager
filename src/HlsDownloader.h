@@ -62,6 +62,35 @@ public:
                const std::string& id = std::string(),
                const RequestContext& ctx = RequestContext{});
 
+    struct Segment {
+        std::string url;
+        uint64_t    seq = 0;   // EXT-X-MEDIA-SEQUENCE value (AES IV fallback)
+        uint64_t    off = 0;   // EXT-X-BYTERANGE offset (valid when ranged)
+        uint64_t    len = 0;   // EXT-X-BYTERANGE length
+        bool        ranged = false;
+    };
+
+    /// Pre-parsed segmented track (used by the DASH .mpd engine to reuse the
+    /// parallel segment pool, resume bitmap, progress loop, and Muxer).
+    struct TrackSpec {
+        std::string          identity_url;
+        std::string          init_url;
+        uint64_t             init_off = 0;
+        uint64_t             init_len = 0;
+        bool                 init_ranged = false;
+        bool                 is_fmp4 = true;
+        std::vector<Segment> segments;
+    };
+
+    /// Download pre-parsed video (+ optional separate audio) segment tracks
+    /// and remux losslessly into `output_path`.
+    bool StartPreParsed(const std::string& manifest_url,
+                        TrackSpec video,
+                        TrackSpec audio,
+                        const std::string& output_path,
+                        const std::string& id = std::string(),
+                        const RequestContext& ctx = RequestContext{});
+
     /// Graceful cancel: in-flight segments abort quickly; part files +
     /// sidecar stay on disk so the next Start resumes.
     void Stop();
@@ -72,13 +101,6 @@ public:
     DownloadResult WaitForCompletion();
 
 private:
-    struct Segment {
-        std::string url;
-        uint64_t    seq = 0;   // EXT-X-MEDIA-SEQUENCE value (AES IV fallback)
-        uint64_t    off = 0;   // EXT-X-BYTERANGE offset (valid when ranged)
-        uint64_t    len = 0;   // EXT-X-BYTERANGE length
-        bool        ranged = false;
-    };
     struct KeyInfo {
         std::string method;    // "", "NONE", "AES-128", "SAMPLE-AES", ...
         std::string uri;
@@ -86,6 +108,7 @@ private:
     };
 
     void Orchestrator();
+    void OrchestratorPreParsed();
     void Worker(int worker_index);
     void ProgressLoop();
 
@@ -173,6 +196,10 @@ private:
     std::mutex              meta_mtx_;
     // Per-worker in-flight byte counters for live speed reporting.
     std::vector<std::unique_ptr<std::atomic<uint64_t>>> inflight_;
+
+    bool                    pre_parsed_ = false;
+    TrackSpec               pre_video_;
+    TrackSpec               pre_audio_;
 
     std::vector<std::thread> workers_;
     std::thread              orchestrator_;

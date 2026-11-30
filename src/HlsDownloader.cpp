@@ -225,7 +225,60 @@ bool HlsDownloader::Start(const std::string& url, const std::string& output_path
     result_ = DownloadResult{};
 
     running_ = true;
+    pre_parsed_ = false;
+    pre_video_ = TrackSpec{};
+    pre_audio_ = TrackSpec{};
     orchestrator_ = std::thread(&HlsDownloader::Orchestrator, this);
+    return true;
+}
+
+bool HlsDownloader::StartPreParsed(const std::string& manifest_url,
+                                   TrackSpec video,
+                                   TrackSpec audio,
+                                   const std::string& output_path,
+                                   const std::string& id,
+                                   const RequestContext& ctx) {
+    std::lock_guard<std::mutex> lk(start_mtx_);
+    if (running_) return false;
+    if (orchestrator_.joinable()) orchestrator_.join();
+    if (progress_thread_.joinable()) progress_thread_.join();
+
+    url_ = manifest_url; playlist_url_.clear(); audio_url_.clear();
+    output_path_ = output_path; id_ = id;
+    req_ctx_ = ctx;
+    if (req_headers_) { curl_slist_free_all(req_headers_); req_headers_ = nullptr; }
+    for (const auto& h : req_ctx_.extra_headers)
+        req_headers_ = curl_slist_append(req_headers_, h.c_str());
+    req_jar_lines_.clear();
+    if (!req_ctx_.cookie_jar.empty()) {
+        size_t pos = 0;
+        while (pos < req_ctx_.cookie_jar.size()) {
+            size_t nl = req_ctx_.cookie_jar.find('\n', pos);
+            if (nl == std::string::npos) nl = req_ctx_.cookie_jar.size();
+            std::string line = req_ctx_.cookie_jar.substr(pos, nl - pos);
+            pos = nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            if (std::count(line.begin(), line.end(), '\t') != 6) continue;
+            req_jar_lines_.push_back(std::move(line));
+        }
+    }
+
+    segments_.clear(); init_url_.clear(); is_fmp4_ = true;
+    init_off_ = init_len_ = 0; init_ranged_ = false;
+    key_ = KeyInfo{}; key_iv_.clear(); key_bytes_.clear(); init_done_ = false;
+    completed_.clear(); resuming_ = false;
+    { std::lock_guard<std::mutex> fl(fail_mtx_); fail_reason_.clear(); }
+    stop_requested_ = false; abort_ = false; progress_stop_ = false;
+    next_seg_ = 0; segs_done_ = 0; bytes_done_ = 0; active_workers_ = 0;
+    track_base_bytes_ = 0;
+    result_ = DownloadResult{};
+
+    pre_parsed_ = true;
+    pre_video_ = std::move(video);
+    pre_audio_ = std::move(audio);
+    running_ = true;
+    orchestrator_ = std::thread(&HlsDownloader::OrchestratorPreParsed, this);
     return true;
 }
 
@@ -844,6 +897,98 @@ void HlsDownloader::Orchestrator() {
                          &mux_err)) {
             std::error_code ec;
             fs::remove(fs::u8path(output_path_), ec);   // never leave a broken output
+            Fail("Failed to mux audio and video: " + mux_err);
+            return Finish();
+        }
+        std::error_code ec;
+        fs::remove(vtrack, ec);
+        fs::remove(atrack, ec);
+        fs::remove(TrackIdPath(vtrack), ec);
+        fs::remove(TrackIdPath(atrack), ec);
+    }
+
+    result_.status = DownloadStatus::Completed;
+    result_.file_path = output_path_;
+    result_.total_bytes = static_cast<double>(bytes_done_.load());
+    result_.downloaded_bytes = static_cast<double>(bytes_done_.load());
+    Finish();
+}
+
+void HlsDownloader::OrchestratorPreParsed() {
+    result_ = DownloadResult{};
+    result_.id = id_;
+
+    if (pre_video_.segments.empty()) {
+        Fail("No media segments found in DASH manifest.");
+        return Finish();
+    }
+
+    const bool have_audio = !pre_audio_.segments.empty();
+
+    // Ensure a muxable container extension (.mp4 by default; keep .webm if given).
+    {
+        fs::path p = fs::u8path(output_path_);
+        const std::string ext = p.extension().u8string();
+        if (_stricmp(ext.c_str(), ".mp4") != 0 &&
+            _stricmp(ext.c_str(), ".webm") != 0 &&
+            _stricmp(ext.c_str(), ".mkv") != 0 &&
+            _stricmp(ext.c_str(), ".m4a") != 0) {
+            p.replace_extension(".mp4");
+            output_path_ = p.u8string();
+            if (path_resolved_cb_) path_resolved_cb_(id_, output_path_);
+        }
+        const std::string uniq = UniquifyPath(output_path_);
+        if (uniq != output_path_) {
+            output_path_ = uniq;
+            if (path_resolved_cb_) path_resolved_cb_(id_, output_path_);
+        }
+    }
+
+    const fs::path vtrack = have_audio ? fs::u8path(output_path_ + ".vtrk")
+                                       : fs::u8path(output_path_);
+    const fs::path atrack = fs::u8path(output_path_ + ".atrk");
+
+    auto load_track = [&](const TrackSpec& spec) {
+        segments_ = spec.segments;
+        init_url_ = spec.init_url;
+        init_off_ = spec.init_off;
+        init_len_ = spec.init_len;
+        init_ranged_ = spec.init_ranged;
+        is_fmp4_ = spec.is_fmp4;
+        key_ = KeyInfo{}; key_iv_.clear(); key_bytes_.clear();
+        init_done_ = false;
+        playlist_url_ = spec.identity_url.empty() ? url_ : spec.identity_url;
+    };
+
+    auto track_aborted = [this]() {
+        std::lock_guard<std::mutex> lk(fail_mtx_);
+        if (stop_requested_ && fail_reason_.empty()) {
+            result_.status = DownloadStatus::Stopped;
+            result_.file_path = output_path_;
+        }
+    };
+
+    // Primary track (video, or audio-only when single-track).
+    load_track(pre_video_);
+    if (have_audio && TrackDone(vtrack, HashUrl(playlist_url_))) {
+        std::error_code ec;
+        const auto vsz = fs::file_size(vtrack, ec);
+        if (!ec) bytes_done_ += vsz;
+    } else {
+        if (!RunParsedTrack(vtrack)) { track_aborted(); return Finish(); }
+    }
+
+    // Separate audio track + lossless remux into the final container.
+    if (have_audio) {
+        load_track(pre_audio_);
+        if (!TrackDone(atrack, HashUrl(playlist_url_))) {
+            if (!RunParsedTrack(atrack)) { track_aborted(); return Finish(); }
+        }
+        std::string mux_err;
+        if (!MuxAvTracks(vtrack.u8string(), atrack.u8string(), output_path_,
+                         &mux_err)) {
+            std::error_code ec;
+            fs::remove(fs::u8path(output_path_), ec);
             Fail("Failed to mux audio and video: " + mux_err);
             return Finish();
         }

@@ -182,6 +182,16 @@ private:
                               const std::string& suggested_name,
                               int max_height);
 
+    // Fetch and parse a DASH .mpd manifest on a worker thread, then route to
+    // DashDownloader (whole-file), HlsDownloader::StartPreParsed (segmented),
+    // or YtDlpDownloader (fallback for unsupported manifest layouts).
+    void StartMpdDownload(std::shared_ptr<JobSlot> slot,
+                          const std::string& mpd_url,
+                          const std::string& out_path,
+                          const std::string& id,
+                          RequestContext req_ctx,
+                          const std::string& suggested_name);
+
     // Divide the global speed limit across all currently running jobs.
     void UpdateActiveSpeedLimits();
 

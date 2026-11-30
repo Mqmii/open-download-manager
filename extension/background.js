@@ -481,6 +481,40 @@ const trackStems = new Map();
 // keep ALL track files beside the master — same-directory progressive media
 // is a track even when the master doesn't list its stem (preview streams).
 const trackDirs = new Map();
+// tabId -> Set(url prefixes of .mpd manifests): DASH players that name fMP4
+// chunks .m4v/.m4a/.mp4 under the manifest's directory otherwise flood the tab
+// list with hundreds of 4-second segments and evict the .mpd itself.
+const mpdPrefixes = new Map();
+
+function isMpdSegment(tabId, url) {
+  const prefixes = mpdPrefixes.get(tabId);
+  if (!prefixes || !prefixes.size) return false;
+  for (const p of prefixes) {
+    if (url.startsWith(p)) return true;
+  }
+  return false;
+}
+
+function registerMpdPrefix(tabId, prefix) {
+  if (!prefix) return;
+  let set = mpdPrefixes.get(tabId);
+  if (!set) { set = new Set(); mpdPrefixes.set(tabId, set); }
+  set.add(prefix);
+  const m = mediaCache.get(tabId);
+  if (!m) return;
+  let removed = false;
+  for (const [k, it] of m) {
+    if ((it.kind === 'video' || it.kind === 'audio') && it.url.startsWith(prefix)) {
+      m.delete(k);
+      removed = true;
+    }
+  }
+  if (removed) {
+    updateBadge(tabId);
+    notifyTabMedia(tabId);
+    persistTabMedia(tabId);
+  }
+}
 
 // Origin + path up to the last '/' ("https://v.redd.it/abc/").
 function urlDir(u) {
@@ -689,6 +723,9 @@ function mediaKey(url, kind) {
 }
 
 function addMedia(tabId, item) {
+  if ((item.kind === 'video' || item.kind === 'audio') && isMpdSegment(tabId, item.url)) {
+    return;
+  }
   let m = mediaCache.get(tabId);
   if (!m) {
     m = new Map();
@@ -709,9 +746,13 @@ function addMedia(tabId, item) {
   // item.url to the chosen video rung.
   const rungUrl = item.url;
   if (item.kind === 'dash') {
-    item.size = 0;              // a rung response is a slice; its length lies
-    const changed = mergeMetaDashRung(prev || item, rungUrl);
-    if (prev && changed) enrichMetaDash(tabId, prev);
+    item.size = 0;              // a rung response or manifest length lies
+    if (fbDashInfo(rungUrl)) {
+      const changed = mergeMetaDashRung(prev || item, rungUrl);
+      if (prev && changed) enrichMetaDash(tabId, prev);
+    } else {
+      item.isMpd = true;
+    }
   }
   if (prev) {
     prev.size = Math.max(prev.size || 0, item.size || 0);
@@ -731,7 +772,14 @@ function addMedia(tabId, item) {
       if (oldestKey) m.delete(oldestKey);
     }
     if (item.kind === 'hls') enrichHls(tabId, item);
-    if (item.kind === 'dash') enrichMetaDash(tabId, item);
+    if (item.kind === 'dash') {
+      if (item.isMpd) {
+        registerMpdPrefix(tabId, urlDir(item.url));
+        enrichMpd(tabId, item);
+      } else {
+        enrichMetaDash(tabId, item);
+      }
+    }
     updateBadge(tabId);
     notifyTabMedia(tabId);
   }
@@ -880,6 +928,54 @@ async function enrichHls(tabId, item) {
   notifyTabMedia(tabId);
 }
 
+// Inspect a generic MPEG-DASH .mpd manifest so the panel can display the best
+// video resolution ("DASH · 1080p") and flag DRM-encrypted or live streams
+// honestly instead of letting the user start a doomed download.
+async function enrichMpd(tabId, item) {
+  if (item.enriched) return;
+  item.enriched = true;
+  const epoch = currentEpoch(tabId);
+  let body = '';
+  try {
+    const r = await fetchWithTimeout(item.url, { credentials: 'include' }, 10000);
+    if (!r.ok) return;
+    body = await r.text();
+  } catch (e) { return; }
+  if (currentEpoch(tabId) !== epoch) return;
+
+  if (/\btype\s*=\s*["']dynamic["']/i.test(body)) item.live = true;
+
+  // Check for DRM (<ContentProtection>) when no clear AdaptationSet is visible.
+  const hasCp = /<\s*(?:[\w.-]+:)?ContentProtection\b/i.test(body);
+  if (hasCp) {
+    // If every AdaptationSet carries ContentProtection, flag the manifest as DRM.
+    const asBlocks = body.match(/<\s*(?:[\w.-]+:)?AdaptationSet\b[\s\S]*?<\/\s*(?:[\w.-]+:)?AdaptationSet\s*>/gi) || [];
+    const videoAudioBlocks = asBlocks.filter(b =>
+      !/\bcontentType\s*=\s*["'](?:text|image)["']/i.test(b) &&
+      !/\bmimeType\s*=\s*["'](?:text|image|application)\//i.test(b));
+    if (!videoAudioBlocks.length ||
+        videoAudioBlocks.every(b => /<\s*(?:[\w.-]+:)?ContentProtection\b/i.test(b))) {
+      item.drm = true;
+    }
+  }
+
+  let bestH = 0;
+  const repRe = /<\s*(?:[\w.-]+:)?Representation\b([^>]*)>/gi;
+  let m;
+  while ((m = repRe.exec(body)) !== null) {
+    const attrs = m[1];
+    const hm = /\bheight\s*=\s*["'](\d+)["']/i.exec(attrs);
+    const wm = /\bwidth\s*=\s*["'](\d+)["']/i.exec(attrs);
+    if (hm) {
+      const h = wm ? Math.min(+wm[1], +hm[1]) : +hm[1];
+      if (h > bestH) bestH = h;
+    }
+  }
+  if (bestH) item.res = bestH + 'p';
+  persistTabMedia(tabId);
+  notifyTabMedia(tabId);
+}
+
 // Stamp already-listed progressive entries that are really CMAF track files
 // of a known master (they download fine but are silent / audio-only).
 function markTracks(tabId) {
@@ -940,6 +1036,14 @@ function hydrateTabMedia(tabId) {
               dirs.add(d);
             }
           }
+          if (it.kind === 'dash' && it.isMpd) {
+            const d = urlDir(it.url);
+            if (d) {
+              let mp = mpdPrefixes.get(tabId);
+              if (!mp) { mp = new Set(); mpdPrefixes.set(tabId, mp); }
+              mp.add(d);
+            }
+          }
         }
         if (dirs) markTracks(tabId);
       }
@@ -989,6 +1093,7 @@ function clearTabMedia(tabId, skipBadge) {
   mediaCache.delete(tabId);
   trackStems.delete(tabId);
   trackDirs.delete(tabId);
+  mpdPrefixes.delete(tabId);
   try {
     const p = chrome.storage.session.remove(MEDIA_PREFIX + tabId);
     if (p && p.catch) p.catch(() => {});
@@ -1234,6 +1339,9 @@ async function handleMediaDownload(msg, sender) {
            'This Instagram/Facebook video streams audio and video separately. ' +
            'Use the "Download" button on the video.');
     return false;
+  } else if (kind === 'dash') {
+    // Generic MPEG-DASH .mpd manifest: native .mpd engine with yt-dlp fallback.
+    payload.type = 'mpd';
   }
   const ok = await sendToOdm(payload);
   if (!ok) {
@@ -1256,6 +1364,8 @@ function suggestMediaFilename(title, url, ext, kind) {
   if (!base) return filenameFromUrl(url);
   if (kind === 'hls')
     return base.replace(/\.(m3u8|mp4|ts|mkv|webm|mov)$/i, '');
+  if (kind === 'dash' && String(ext || '').toLowerCase() === 'mpd')
+    return base.replace(/\.(mpd|mp4|mkv|webm|mov)$/i, '') + '.mp4';
   let e = String(ext || extOfUrl(url) || '').toLowerCase();
   if (!e) e = 'mp4';
   if (base.toLowerCase().endsWith('.' + e)) return base;

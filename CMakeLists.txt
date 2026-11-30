@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.15.0)
 
 project(ODM
         LANGUAGES C CXX
-        VERSION 0.4.2)
+        VERSION 0.4.3)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -50,6 +50,8 @@ add_app(${APP_NAME}
     src/HlsDownloader.cpp
     src/DashDownloader.h
     src/DashDownloader.cpp
+    src/MpdParser.h
+    src/MpdParser.cpp
     src/YtDlp.h
     src/YtDlp.cpp
     src/YtDlpDownloader.h
@@ -298,6 +300,23 @@ if(ODM_BUILD_TESTS)
         target_link_libraries(checksum_test PRIVATE bcrypt)
     endif()
     add_test(NAME checksum COMMAND checksum_test)
+
+    # Asserts MPEG-DASH .mpd manifest parsing (SegmentTemplate, SegmentTimeline,
+    # SegmentList, BaseURL, DRM/live gates) and end-to-end loopback download.
+    add_executable(mpd_parser_test
+        tools/mpd_parser_test.cpp
+        src/MpdParser.cpp
+        src/HlsDownloader.cpp
+        src/Downloader.cpp
+        src/Muxer.cpp
+        src/TrackId.cpp)
+    target_include_directories(mpd_parser_test PRIVATE src ${FFMPEG_INCLUDE_DIRS})
+    target_link_directories(mpd_parser_test PRIVATE ${FFMPEG_LIBRARY_DIRS})
+    target_link_libraries(mpd_parser_test PRIVATE CURL::libcurl ${FFMPEG_LIBRARIES})
+    if(WIN32)
+        target_link_libraries(mpd_parser_test PRIVATE ws2_32 bcrypt)
+    endif()
+    add_test(NAME mpd_parser COMMAND mpd_parser_test)
 endif()
 
 # yt-dlp.exe (YouTube extraction) is not in the repository -- it is a 17 MB
