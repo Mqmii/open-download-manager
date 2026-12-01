@@ -901,9 +901,36 @@ static LRESULT CALLBACK ODMWndProc(HWND hwnd, UINT msg,
     }
     return CallWindowProcW(g_orig_wndproc, hwnd, msg, wParam, lParam);
 }
+// Register or remove ODM from the current user's Windows startup Run key so
+// Windows launches ODM minimized to the system tray at login.
+static void SetStartWithWindows(bool enabled) {
+    static constexpr const wchar_t* kRunKey =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    static constexpr const wchar_t* kValueName = L"OpenDownloadManager";
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+        return;
+
+    if (enabled) {
+        wchar_t exe[MAX_PATH] = {0};
+        DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            std::wstring cmd = L"\"";
+            cmd += exe;
+            cmd += L"\" --minimized";
+            RegSetValueExW(key, kValueName, 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(cmd.c_str()),
+                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+        }
+    } else {
+        RegDeleteValueW(key, kValueName);
+    }
+    RegCloseKey(key);
+}
 #endif // _WIN32
 
-ODMApp::ODMApp() {
+ODMApp::ODMApp(bool start_minimized) {
     using namespace ultralight;
 
 #if defined(_WIN32)
@@ -928,9 +955,10 @@ ODMApp::ODMApp() {
     app_ = App::Create();
     app_->set_listener(this);
 
-    window_ = Window::Create(app_->main_monitor(), 1100, 720, false,
-                             kWindowFlags_Titled | kWindowFlags_Resizable |
-                             kWindowFlags_Maximizable);
+    unsigned int win_flags = kWindowFlags_Titled | kWindowFlags_Resizable |
+                             kWindowFlags_Maximizable;
+    if (start_minimized) win_flags |= kWindowFlags_Hidden;
+    window_ = Window::Create(app_->main_monitor(), 1100, 720, false, win_flags);
     // Concatenated at compile time from the CMake project version, the same
     // define the bridge reports and the update check compares against — so
     // the number in the title bar cannot drift from the build it belongs to.
@@ -1926,6 +1954,10 @@ void ODMApp::JS_ApplySettings(const ultralight::JSObject&,
     }
     UpdateActiveSpeedLimits();
     // args[3] (downloadPath) is stored in localStorage on the JS side.
+#if defined(_WIN32)
+    if (args.size() >= 5 && args[4].IsBoolean())
+        SetStartWithWindows(args[4].ToBoolean());
+#endif
 }
 
 ultralight::JSValue

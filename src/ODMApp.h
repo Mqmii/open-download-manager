@@ -33,7 +33,7 @@ class ODMApp : public ultralight::WindowListener,
                public ultralight::ViewListener,
                public ultralight::AppListener {
 public:
-    ODMApp();
+    explicit ODMApp(bool start_minimized = false);
     virtual ~ODMApp();
 
     void Run();

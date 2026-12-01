@@ -73,6 +73,7 @@ const el = {
   optSaveBtn:     document.getElementById('options-save-btn'),
   optPathInput:   document.getElementById('opt-download-path'),
   optBrowseBtn:   document.getElementById('opt-browse-btn'),
+  optStartupToggle: document.getElementById('opt-startup-toggle'),
   optConcurrent:  document.getElementById('opt-concurrent'),
   optConcurrentVal: document.getElementById('opt-concurrent-val'),
   optConnections: document.getElementById('opt-connections'),
@@ -1308,6 +1309,7 @@ function showStatusToast(msg) {
 
 const DEFAULT_OPTIONS = {
   downloadPath: '',
+  startWithWindows: true,
   maxConcurrent: 3,
   connections: 8,
   threshold: 10485760,
@@ -1332,6 +1334,9 @@ function loadOptions() {
 
 function applyOptionsToUI() {
   el.optPathInput.value = optionsCache.downloadPath || '';
+  if (el.optStartupToggle) {
+    el.optStartupToggle.classList.toggle('on', optionsCache.startWithWindows !== false);
+  }
   if (el.optConcurrent) {
     const mc = getMaxConcurrent();
     el.optConcurrent.value = mc;
@@ -1347,6 +1352,9 @@ function applyOptionsToUI() {
 
 function saveOptions() {
   optionsCache.downloadPath = el.optPathInput.value.trim();
+  if (el.optStartupToggle) {
+    optionsCache.startWithWindows = el.optStartupToggle.classList.contains('on');
+  }
   if (el.optConcurrent) {
     optionsCache.maxConcurrent = Math.max(1, Math.min(10, parseInt(el.optConcurrent.value, 10) || 3));
   }
@@ -1381,7 +1389,8 @@ function applyOptionsToNative() {
     optionsCache.connections,
     optionsCache.threshold,
     optionsCache.speedLimitEnabled ? optionsCache.speedLimit * 1024 : 0,
-    optionsCache.downloadPath
+    optionsCache.downloadPath,
+    optionsCache.startWithWindows !== false
   );
 }
 
@@ -1943,6 +1952,13 @@ function setupOptionsEventListeners() {
       el.optPathInput.value = 'C:\\Downloads\\DownloadManager';
     }
   });
+
+  // Start with Windows toggle switch.
+  if (el.optStartupToggle) {
+    el.optStartupToggle.addEventListener('click', () => {
+      el.optStartupToggle.classList.toggle('on');
+    });
+  }
 
   // Speed limit toggle switch. A plain div (clicks on it work reliably in
   // Ultralight, unlike styled checkbox inputs); its .on class is the single
