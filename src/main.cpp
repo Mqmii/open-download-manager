@@ -6,6 +6,8 @@
   #define WIN32_LEAN_AND_MEAN
   #define NOMINMAX
   #include <windows.h>
+  #include <ole2.h>
+  #pragma comment(lib, "ole32.lib")
 #endif
 
 int main(int argc, char* argv[]) {
@@ -34,10 +36,19 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
-    odm::ODMApp app(start_minimized);
-    app.Run();
+#if defined(_WIN32)
+    // OLE must be initialized on the UI thread for native drag-out (SHDoDragDrop)
+    // and modern Shell dialogs; scoped outside ODMApp so it outlives Ultralight.
+    const bool ole_ok = SUCCEEDED(OleInitialize(nullptr));
+#endif
+
+    {
+        odm::ODMApp app(start_minimized);
+        app.Run();
+    }
 
 #if defined(_WIN32)
+    if (ole_ok) OleUninitialize();
     if (inst_mtx) CloseHandle(inst_mtx);
 #endif
     return 0;

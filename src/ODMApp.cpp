@@ -11,6 +11,7 @@
 #include "YtDlp.h"
 
 #include <Ultralight/ConsoleMessage.h>
+#include <Ultralight/MouseEvent.h>
 #include <Ultralight/View.h>
 
 #include <algorithm>
@@ -38,12 +39,15 @@
 #if defined(_WIN32)
   #include <windows.h>
   #include <windowsx.h>   // GET_X_LPARAM / GET_Y_LPARAM
+  #include <ole2.h>       // IDataObject / DROPEFFECT_*
   #include <shellapi.h>
   #include <commdlg.h>
-  #include <shlobj.h>      // SHGetKnownFolderPath
+  #include <shlobj.h>      // SHGetKnownFolderPath / SHDoDragDrop
+  #include <shobjidl.h>    // IShellItemArray / IShellItemImageFactory / IDragSourceHelper2
   #include <knownfolders.h> // FOLDERID_Downloads
   #include <dwmapi.h>       // DwmSetWindowAttribute
   #include <timeapi.h>      // timeBeginPeriod / timeEndPeriod
+  #pragma comment(lib, "ole32.lib")
   #pragma comment(lib, "comdlg32.lib")
   #pragma comment(lib, "shell32.lib")
   #pragma comment(lib, "dwmapi.lib")
@@ -1254,6 +1258,8 @@ void ODMApp::OnDOMReady(ultralight::View* caller,
         BindJSCallbackWithRetval(&ODMApp::JS_GetPartInfo);
     global["VerifyChecksum"] =
         BindJSCallback(&ODMApp::JS_VerifyChecksum);
+    global["StartFileDrag"] =
+        BindJSCallbackWithRetval(&ODMApp::JS_StartFileDrag);
     global["OpenReleasesPage"] =
         BindJSCallbackWithRetval(&ODMApp::JS_OpenReleasesPage);
     global["InstallUpdate"] =
@@ -2719,6 +2725,184 @@ void ODMApp::JS_VerifyChecksum(const ultralight::JSObject&,
            << EscapeJS(req_id) << "', '" << EscapeJS(json.str()) << "');";
         mail->PostJS(js.str());
     }).detach();
+}
+
+ultralight::JSValue
+ODMApp::JS_StartFileDrag(const ultralight::JSObject&,
+                         const ultralight::JSArgs& args) {
+#if defined(_WIN32)
+    if (file_drag_active_ || args.size() < 1)
+        return ultralight::JSValue(false);
+
+    // Paths are passed as a single newline-delimited string (not a JSArray)
+    // because Ultralight's JSArray::operator[] returns a JSPropertyValue proxy
+    // that slices to an empty JSValue if copied into a JSValue local.
+    std::vector<std::string> raw_paths;
+    if (args[0].IsString()) {
+        std::string joined = ToStdStr(args[0].ToString());
+        size_t start = 0;
+        while (start <= joined.size()) {
+            size_t nl = joined.find('\n', start);
+            std::string part = (nl == std::string::npos)
+                ? joined.substr(start)
+                : joined.substr(start, nl - start);
+            if (!part.empty() && part.back() == '\r') part.pop_back();
+            if (!part.empty()) raw_paths.push_back(std::move(part));
+            if (nl == std::string::npos) break;
+            start = nl + 1;
+        }
+    }
+
+    std::vector<std::wstring> wpaths;
+    for (const std::string& p : raw_paths) {
+        if (p.empty()) continue;
+        std::wstring wp = Utf8ToWide(p);
+        if (wp.empty()) continue;
+        // Shell PIDL parsing requires native backslashes.
+        std::replace(wp.begin(), wp.end(), L'/', L'\\');
+
+        const DWORD needed = GetFullPathNameW(wp.c_str(), 0, nullptr, nullptr);
+        if (needed == 0) continue;
+        std::wstring full(needed, L'\0');
+        const DWORD written = GetFullPathNameW(wp.c_str(), needed, full.data(), nullptr);
+        if (written == 0 || written >= needed) continue;
+        full.resize(written);
+
+        const DWORD attrs = GetFileAttributesW(full.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+
+        bool dup = false;
+        for (const auto& existing : wpaths) {
+            if (CompareStringOrdinal(existing.c_str(), -1, full.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) wpaths.push_back(std::move(full));
+    }
+
+    if (wpaths.empty()) {
+        PostJS("UI.onStatus('File does not exist on disk.');");
+        return ultralight::JSValue(false);
+    }
+
+    // Never run SHDoDragDrop synchronously inside a JS callback: it pumps a
+    // nested modal message loop while View::FireMouseEvent and JavaScriptCore
+    // are still on the stack. Deferring to the next OnUpdate tick keeps the
+    // native drag loop completely outside WebKit.
+    file_drag_active_ = true;
+    PostNativeTask([this, paths = std::move(wpaths)]() {
+        RunNativeFileDrag(paths);
+    });
+    return ultralight::JSValue(true);
+#else
+    (void)args;
+    return ultralight::JSValue(false);
+#endif
+}
+
+void ODMApp::RunNativeFileDrag(const std::vector<std::wstring>& wpaths) {
+#if defined(_WIN32)
+    bool dropped = false;
+    const size_t file_count = wpaths.size();
+
+    // Abort if the user already released the primary mouse button before OnUpdate ran.
+    const int primary_vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    if ((GetAsyncKeyState(primary_vk) & 0x8000) != 0 && !wpaths.empty()) {
+        ReleaseCapture();
+
+        std::vector<PIDLIST_ABSOLUTE> pidls;
+        pidls.reserve(wpaths.size());
+        for (const std::wstring& wp : wpaths) {
+            PIDLIST_ABSOLUTE pidl = nullptr;
+            if (SUCCEEDED(SHParseDisplayName(wp.c_str(), nullptr, &pidl, 0, nullptr)) && pidl)
+                pidls.push_back(pidl);
+        }
+
+        if (!pidls.empty()) {
+            IShellItemArray* item_array = nullptr;
+            if (SUCCEEDED(SHCreateShellItemArrayFromIDLists(
+                    static_cast<UINT>(pidls.size()),
+                    const_cast<LPCITEMIDLIST*>(pidls.data()),
+                    &item_array)) && item_array) {
+                IDataObject* data_obj = nullptr;
+                if (SUCCEEDED(item_array->BindToHandler(
+                        nullptr, BHID_DataObject, IID_PPV_ARGS(&data_obj))) && data_obj) {
+                    // Attach the file's Windows thumbnail/icon and enable native
+                    // drop description badges ("Copy to Desktop", etc.).
+                    IShellItem* first_item = nullptr;
+                    if (SUCCEEDED(item_array->GetItemAt(0, &first_item)) && first_item) {
+                        IShellItemImageFactory* img_factory = nullptr;
+                        if (SUCCEEDED(first_item->QueryInterface(IID_PPV_ARGS(&img_factory))) &&
+                            img_factory) {
+                            HBITMAP hbmp = nullptr;
+                            const SIZE sz{96, 96};
+                            if (SUCCEEDED(img_factory->GetImage(
+                                    sz, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK, &hbmp)) && hbmp) {
+                                IDragSourceHelper2* dsh2 = nullptr;
+                                if (SUCCEEDED(CoCreateInstance(
+                                        CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(&dsh2))) && dsh2) {
+                                    dsh2->SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT);
+                                    BITMAP bm{};
+                                    if (GetObjectW(hbmp, sizeof(bm), &bm) > 0 &&
+                                        bm.bmWidth > 0 && bm.bmHeight > 0) {
+                                        SHDRAGIMAGE sdi{};
+                                        sdi.sizeDragImage.cx = bm.bmWidth;
+                                        sdi.sizeDragImage.cy = bm.bmHeight;
+                                        sdi.ptOffset.x       = bm.bmWidth / 2;
+                                        sdi.ptOffset.y       = bm.bmHeight / 2;
+                                        sdi.hbmpDragImage    = hbmp;
+                                        sdi.crColorKey       = CLR_INVALID;
+                                        if (SUCCEEDED(dsh2->InitializeFromBitmap(&sdi, data_obj))) {
+                                            hbmp = nullptr; // owned by the drag helper now
+                                        }
+                                    }
+                                    dsh2->Release();
+                                }
+                                if (hbmp) DeleteObject(hbmp);
+                            }
+                            img_factory->Release();
+                        }
+                        first_item->Release();
+                    }
+
+                    // Allow Copy and Link only: omitting Move prevents Explorer
+                    // from silently relocating downloaded files out of ODM's
+                    // Downloads folder when dropped on the same drive.
+                    DWORD effect = DROPEFFECT_NONE;
+                    const HRESULT hr = SHDoDragDrop(
+                        nullptr, data_obj, nullptr,
+                        DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
+                    dropped = (hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE);
+                    data_obj->Release();
+                }
+                item_array->Release();
+            }
+            for (PIDLIST_ABSOLUTE p : pidls) CoTaskMemFree(p);
+        }
+    }
+
+    // SHDoDragDrop consumed the real WM_LBUTTONUP; synthesize an off-view
+    // release so WebCore does not stay stuck thinking the button is held down.
+    if (overlay_ && overlay_->view()) {
+        ultralight::MouseEvent evt{};
+        evt.type   = ultralight::MouseEvent::kType_MouseUp;
+        evt.button = ultralight::MouseEvent::kButton_Left;
+        evt.x      = -1;
+        evt.y      = -1;
+        overlay_->view()->FireMouseEvent(evt);
+    }
+
+    file_drag_active_ = false;
+    std::ostringstream js;
+    js << "if (window.UI && UI.onFileDragEnd) UI.onFileDragEnd("
+       << (dropped ? "true" : "false") << ", " << file_count << ");";
+    PostJS(js.str());
+#else
+    (void)wpaths;
+#endif
 }
 
 // --- Engine callbacks ------------------------------------------------------

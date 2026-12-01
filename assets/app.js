@@ -5,6 +5,9 @@
 let downloads = [];
 let selectedId = null;
 let activeCategory = 'all';
+// Native OS drag-out state for finished rows in the table.
+let rowDrag = null;
+let suppressRowClickUntil = 0;
 // Starts requested while another download is running are queued here and
 // kicked off one by one from UI.onComplete as the engine frees up. This avoids
 // the Stop->Start race where the new job silently never starts.
@@ -624,6 +627,7 @@ function renderTable() {
   el.tableBody.innerHTML = filtered.map(dl => {
     const isSelected = selectedId === dl.id;
     const isDownloading = dl.status === 'downloading';
+    const isDraggable = dl.status === 'finished' && !!dl.path;
     const id = escapeHtml(dl.id);
     const name = escapeHtml(dl.name);
     // The status also lands in a class attribute, so it is escaped before it
@@ -656,8 +660,12 @@ function renderTable() {
     // Status text format
     let statusHTML = `<div class="status-cell-wrap"><span class="status-badge ${status}">${escapeHtml(capitalize(dl.status))}</span>${rowActionBtn}</div>`;
 
+    const rowClasses = [];
+    if (isSelected) rowClasses.push('selected');
+    if (isDraggable) rowClasses.push('draggable-row');
+
     return `
-      <tr data-id="${id}" class="${isSelected ? 'selected' : ''}">
+      <tr data-id="${id}" class="${rowClasses.join(' ')}">
         <td class="cb-cell"><input type="checkbox" class="row-checkbox" data-id="${id}" ${dl.checked ? 'checked' : ''} /></td>
         <td>
           <div class="file-name-cell">
@@ -731,6 +739,15 @@ function syncSelectAllCheckbox() {
   el.selectAll.indeterminate = ticked > 0 && ticked < boxes.length;
 }
 
+function clearRowDragState() {
+  rowDrag = null;
+  if (el && el.tableBody) {
+    el.tableBody.querySelectorAll('tr.dragging-row').forEach(r => {
+      r.classList.remove('dragging-row');
+    });
+  }
+}
+
 // Capitalize helper
 function capitalize(s) {
   return s.charAt(0).toUpperCase() + s.slice(1);
@@ -768,6 +785,7 @@ function setupEventListeners() {
   // clicking the checkbox area actually targets the parent <td class="cb-cell">.
   // We detect that and manually toggle the checkbox.
   el.tableBody.addEventListener('click', (e) => {
+    if (Date.now() < suppressRowClickUntil) return;
     const tr = e.target.closest('tr');
     if (!tr || tr.classList.contains('empty-row')) return;
     
@@ -840,6 +858,83 @@ function setupEventListeners() {
       return;
     }
     openDownloadedFile(dl);
+  });
+
+  // Drag finished download row(s) out of ODM onto other windows (Explorer,
+  // Desktop, browsers, Discord, etc.). A 6px threshold keeps clicks and
+  // double-clicks unaffected. Do NOT check MouseEvent.buttons here: Ultralight
+  // does not populate the buttons bitmask on mousemove; native Win32 checks
+  // GetAsyncKeyState(VK_LBUTTON) before entering SHDoDragDrop.
+  const DRAG_THRESHOLD_PX = 6;
+  el.tableBody.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('.cb-cell') || e.target.closest('.row-action-btn')) return;
+    const tr = e.target.closest('tr');
+    if (!tr || tr.classList.contains('empty-row')) return;
+
+    const id = tr.getAttribute('data-id');
+    const dl = downloads.find(x => x.id === id);
+    if (!dl) return;
+
+    // If the grabbed row is checked, drag every checked finished file together;
+    // otherwise drag just the grabbed row (when finished).
+    const targets = dl.checked
+      ? downloads.filter(x => x.checked && x.status === 'finished' && x.path)
+      : (dl.status === 'finished' && dl.path ? [dl] : []);
+    if (targets.length === 0) return;
+
+    rowDrag = {
+      id: dl.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      started: false,
+      targets
+    };
+  });
+
+  document.addEventListener('mousemove', (e) => {
+    if (!rowDrag || rowDrag.started) return;
+    const dx = e.clientX - rowDrag.startX;
+    const dy = e.clientY - rowDrag.startY;
+    if (dx * dx + dy * dy < DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) return;
+
+    const targets = rowDrag.targets;
+    if (!targets.some(d => d.checked)) {
+      selectedId = rowDrag.id;
+      el.tableBody.querySelectorAll('tr').forEach(r => {
+        r.classList.toggle('selected', r.getAttribute('data-id') === selectedId);
+      });
+      updateToolbarState();
+    }
+
+    if (typeof StartFileDrag !== 'function') {
+      rowDrag = null;
+      return;
+    }
+
+    const paths = targets.map(d => d.path).join('\n');
+    if (StartFileDrag(paths)) {
+      rowDrag.started = true;
+      suppressRowClickUntil = Date.now() + 400;
+      const dragIds = new Set(targets.map(d => d.id));
+      el.tableBody.querySelectorAll('tr[data-id]').forEach(r => {
+        if (dragIds.has(r.getAttribute('data-id'))) r.classList.add('dragging-row');
+      });
+    } else {
+      rowDrag = null;
+    }
+  });
+
+  document.addEventListener('mouseup', (e) => {
+    if (e.button === 0 && rowDrag) {
+      clearRowDragState();
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    if (rowDrag && !rowDrag.started) {
+      rowDrag = null;
+    }
   });
 
   
@@ -2796,6 +2891,17 @@ window.UI = {
       el.updatePillText.textContent = 'Preparing…';
     } else if (stage === 'restarting') {
       el.updatePillText.textContent = 'Restarting…';
+    }
+  },
+
+  // 4f. Native Windows file drag-out completed or cancelled.
+  onFileDragEnd(dropped, count) {
+    clearRowDragState();
+    suppressRowClickUntil = Date.now() + 200;
+    if (dropped) {
+      showStatusToast(count > 1
+        ? `Exported ${count} files.`
+        : 'File dragged to target window.');
     }
   },
 

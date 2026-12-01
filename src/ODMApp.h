@@ -14,6 +14,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "BridgeServer.h"
 #include "Downloader.h"
@@ -119,6 +120,11 @@ private:
     // is delivered asynchronously via UI.onChecksum(requestId, json).
     void JS_VerifyChecksum(const ultralight::JSObject& thisObj,
                            const ultralight::JSArgs& args);
+    // Start a native Windows OLE drag-out of one or more finished files so
+    // the user can drop them onto Explorer, browsers, chat apps, etc.
+    // Schedules SHDoDragDrop on the next OnUpdate tick (never inside JS).
+    ultralight::JSValue JS_StartFileDrag(const ultralight::JSObject& thisObj,
+                                         const ultralight::JSArgs& args);
 
     // One independent download slot per active job, so several jobs can run
     // simultaneously and any individual job can be paused without stopping
@@ -227,6 +233,9 @@ private:
     // Localhost bridge to the browser extension (127.0.0.1:47923).
     BridgeServer bridge_;
     void*        hwnd_ = nullptr;   // cached native window handle (Windows)
+    bool         file_drag_active_ = false;
+
+    void RunNativeFileDrag(const std::vector<std::wstring>& wpaths);
 
     // Dedicated thread owning the system-tray icon and its message loop.
     std::thread  tray_thread_;

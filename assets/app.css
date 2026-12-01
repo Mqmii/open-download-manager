@@ -674,6 +674,19 @@ body.hide-disk .disk-widget {
   background-color: var(--purple-translucent);
 }
 
+.downloads-table tbody tr.draggable-row {
+  cursor: grab;
+}
+
+.downloads-table tbody tr.draggable-row:active,
+.downloads-table tbody tr.dragging-row {
+  cursor: grabbing;
+}
+
+.downloads-table tbody tr.dragging-row {
+  opacity: 0.55;
+}
+
 /* Custom Checkbox */
 /* The parent cell must show cursor:pointer because pointer-events:none on the
    checkbox itself prevents it from displaying its own cursor. */
