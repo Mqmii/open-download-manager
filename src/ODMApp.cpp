@@ -46,6 +46,7 @@
   #include <shobjidl.h>    // IShellItemArray / IShellItemImageFactory / IDragSourceHelper2
   #include <knownfolders.h> // FOLDERID_Downloads
   #include <dwmapi.h>       // DwmSetWindowAttribute
+  #include <mmsystem.h>     // PlaySoundW
   #include <timeapi.h>      // timeBeginPeriod / timeEndPeriod
   #pragma comment(lib, "ole32.lib")
   #pragma comment(lib, "comdlg32.lib")
@@ -210,12 +211,18 @@ static std::string GetDownloadsFolder() {
 static const UINT   WM_ODM_TRAY      = WM_APP + 1;
 // Deferred work messages, posted by the WM_ODM_TRAY handler to itself so the
 // shell's notification callback returns immediately (see TrayWndProc).
-static const UINT   WM_ODM_TRAY_OPEN = WM_APP + 2;  // restore the main window
-static const UINT   WM_ODM_TRAY_MENU = WM_APP + 3;  // show the context menu
+static const UINT   WM_ODM_TRAY_OPEN   = WM_APP + 2;  // restore the main window
+static const UINT   WM_ODM_TRAY_MENU   = WM_APP + 3;  // show the context menu
+static const UINT   WM_ODM_TRAY_NOTIFY = WM_APP + 4;  // show a Windows toast notification
 static const UINT   ID_TRAY_OPEN  = 1001;
 static const UINT   ID_TRAY_QUIT  = 1002;
 static const UINT   ODM_TRAY_UID  = 1;
 static const UINT   ID_TRAY_SEP   = 1003;   // owner-draw separator id
+
+struct TrayNotifyPayload {
+    std::wstring title;
+    std::wstring body;
+};
 
 // Fallbacks for older SDK headers (NOTIFYICON_VERSION_4 event codes).
 #ifndef NIN_SELECT
@@ -223,6 +230,9 @@ static const UINT   ID_TRAY_SEP   = 1003;   // owner-draw separator id
 #endif
 #ifndef NIN_KEYSELECT
   #define NIN_KEYSELECT (WM_USER + 1)
+#endif
+#ifndef NIN_BALLOONUSERCLICK
+  #define NIN_BALLOONUSERCLICK (WM_USER + 5)
 #endif
 #ifndef NOTIFYICON_VERSION_4
   #define NOTIFYICON_VERSION_4 4
@@ -812,6 +822,7 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg,
             // once; the deferred handler below runs outside the callback.
             UINT event = LOWORD(lParam);
             if (event == NIN_SELECT || event == NIN_KEYSELECT ||
+                event == NIN_BALLOONUSERCLICK ||
                 event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK) {
                 PostMessageW(hwnd, WM_ODM_TRAY_OPEN, 0, 0);
             } else if (event == WM_CONTEXTMENU || event == WM_RBUTTONUP) {
@@ -830,6 +841,27 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg,
         case WM_ODM_TRAY_MENU: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ShowDarkTrayMenu(hwnd, pt);
+            return 0;
+        }
+
+        case WM_ODM_TRAY_NOTIFY: {
+            auto* payload = reinterpret_cast<TrayNotifyPayload*>(lParam);
+            if (payload) {
+                if (g_tray_added) {
+                    NOTIFYICONDATAW nid{};
+                    nid.cbSize      = sizeof(nid);
+                    nid.hWnd        = hwnd;
+                    nid.uID         = ODM_TRAY_UID;
+                    nid.uFlags      = NIF_INFO;
+                    // Mute the shell's default balloon sound because sound is
+                    // controlled explicitly via the user's Options toggle.
+                    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+                    wcsncpy_s(nid.szInfoTitle, payload->title.c_str(), _TRUNCATE);
+                    wcsncpy_s(nid.szInfo,      payload->body.c_str(),  _TRUNCATE);
+                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+                delete payload;
+            }
             return 0;
         }
 
@@ -932,7 +964,322 @@ static void SetStartWithWindows(bool enabled) {
     }
     RegCloseKey(key);
 }
+
+// Read a text file up to max_bytes, decoding UTF-16 LE BOM or stripping UTF-8 BOM.
+static std::string ReadTextFileUtf8(const std::wstring& wpath, size_t max_bytes = 4 * 1024 * 1024) {
+    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+
+    LARGE_INTEGER sz{};
+    std::string raw;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
+        const size_t to_read = static_cast<size_t>(
+            std::min<long long>(sz.QuadPart, static_cast<long long>(max_bytes)));
+        raw.resize(to_read);
+        DWORD got = 0;
+        if (ReadFile(h, raw.data(), static_cast<DWORD>(to_read), &got, nullptr)) {
+            raw.resize(got);
+        } else {
+            raw.clear();
+        }
+    }
+    CloseHandle(h);
+    if (raw.empty()) return {};
+
+    // UTF-16 LE BOM
+    if (raw.size() >= 2 &&
+        static_cast<unsigned char>(raw[0]) == 0xFF &&
+        static_cast<unsigned char>(raw[1]) == 0xFE) {
+        const size_t wchars = (raw.size() - 2) / 2;
+        std::wstring ws(wchars, L'\0');
+        memcpy(ws.data(), raw.data() + 2, wchars * sizeof(wchar_t));
+        return WideToUtf8(ws.c_str());
+    }
+    // UTF-8 BOM
+    if (raw.size() >= 3 &&
+        static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF) {
+        raw.erase(0, 3);
+    }
+    return raw;
+}
+
+// Extract unique http:// and https:// URLs from arbitrary text (dragged links,
+// clipboard contents, .url/.txt files).
+static void ExtractHttpUrlsFromText(const std::string& text,
+                                    std::vector<std::string>& out) {
+    auto add_unique = [&](std::string u) {
+        while (!u.empty()) {
+            const char back = u.back();
+            if (back == '"' || back == '\'' || back == '>' || back == ')' ||
+                back == ']' || back == ',' || back == ';' || back == '.') {
+                u.pop_back();
+            } else {
+                break;
+            }
+        }
+        if (u.size() < 10) return;
+        for (const auto& existing : out) {
+            if (existing == u) return;
+        }
+        out.push_back(std::move(u));
+    };
+
+    auto starts_http = [&](size_t pos) -> size_t {
+        auto match = [&](const char* pref, size_t n) {
+            if (pos + n > text.size()) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (std::tolower(static_cast<unsigned char>(text[pos + i])) != pref[i])
+                    return false;
+            }
+            return true;
+        };
+        if (match("https://", 8)) return 8;
+        if (match("http://", 7))  return 7;
+        return 0;
+    };
+
+    for (size_t i = 0; i < text.size(); ) {
+        const size_t plen = starts_http(i);
+        if (!plen) { ++i; continue; }
+        size_t j = i + plen;
+        while (j < text.size()) {
+            const unsigned char c = static_cast<unsigned char>(text[j]);
+            if (c <= 0x20 || c == '"' || c == '\'' || c == '<' || c == '>') break;
+            ++j;
+        }
+        if (j > i + plen) {
+            add_unique(text.substr(i, j - i));
+        }
+        i = j;
+    }
+}
+
+static bool HasExtensionCI(const std::wstring& path, const wchar_t* ext) {
+    const size_t elen = wcslen(ext);
+    if (path.size() < elen) return false;
+    return CompareStringOrdinal(path.c_str() + path.size() - elen, static_cast<int>(elen),
+                                ext, static_cast<int>(elen), TRUE) == CSTR_EQUAL;
+}
+
+static std::string ReadGlobalWideAsUtf8(HGLOBAL hglb) {
+    if (!hglb) return {};
+    const SIZE_T bytes = GlobalSize(hglb);
+    const auto* w = static_cast<const wchar_t*>(GlobalLock(hglb));
+    if (!w) return {};
+    const size_t max_chars = bytes / sizeof(wchar_t);
+    size_t len = 0;
+    while (len < max_chars && w[len] != L'\0') ++len;
+    std::wstring ws(w, len);
+    GlobalUnlock(hglb);
+    return WideToUtf8(ws.c_str());
+}
+
+static std::string ReadGlobalAnsiAsUtf8(HGLOBAL hglb) {
+    if (!hglb) return {};
+    const SIZE_T bytes = GlobalSize(hglb);
+    const auto* a = static_cast<const char*>(GlobalLock(hglb));
+    if (!a) return {};
+    size_t len = 0;
+    while (len < bytes && a[len] != '\0') ++len;
+    std::string s(a, len);
+    GlobalUnlock(hglb);
+    return s;
+}
+
+// Inspect an OLE IDataObject dropped from a browser or Explorer and collect
+// any http(s) URLs. Supports browser links (UniformResourceLocatorW/A), plain
+// URL text (CF_UNICODETEXT/CF_TEXT), and .url/.txt files (CF_HDROP).
+static void ExtractUrlsFromDataObject(IDataObject* data_obj,
+                                      std::vector<std::string>& out,
+                                      bool peek_only) {
+    if (!data_obj) return;
+    static const CLIPFORMAT cf_url_w =
+        static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"UniformResourceLocatorW"));
+    static const CLIPFORMAT cf_url_a =
+        static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"UniformResourceLocator"));
+
+    auto try_format = [&](CLIPFORMAT cf, bool is_wide) -> bool {
+        if (!cf) return false;
+        FORMATETC fmt{cf, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM stg{};
+        if (FAILED(data_obj->GetData(&fmt, &stg))) return false;
+        std::string txt = is_wide ? ReadGlobalWideAsUtf8(stg.hGlobal)
+                                  : ReadGlobalAnsiAsUtf8(stg.hGlobal);
+        ReleaseStgMedium(&stg);
+        const size_t before = out.size();
+        ExtractHttpUrlsFromText(txt, out);
+        return out.size() > before;
+    };
+
+    if (try_format(cf_url_w, true))  return;
+    if (try_format(cf_url_a, false)) return;
+    if (try_format(CF_UNICODETEXT, true)) return;
+    if (try_format(CF_TEXT, false)) return;
+
+    FORMATETC hdrop_fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM stg{};
+    if (SUCCEEDED(data_obj->GetData(&hdrop_fmt, &stg))) {
+        HDROP hdrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+        if (hdrop) {
+            const UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                const UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+                if (len == 0) continue;
+                std::wstring wp(len, L'\0');
+                DragQueryFileW(hdrop, i, wp.data(), len + 1);
+                const bool is_url_file = HasExtensionCI(wp, L".url");
+                const bool is_txt_file = HasExtensionCI(wp, L".txt");
+                if (!is_url_file && !is_txt_file) continue;
+                if (peek_only) {
+                    out.push_back("https://placeholder.local/");
+                    break;
+                }
+                if (is_url_file) {
+                    wchar_t url_buf[4096] = {};
+                    GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"",
+                                             url_buf, 4096, wp.c_str());
+                    if (url_buf[0] != L'\0')
+                        ExtractHttpUrlsFromText(WideToUtf8(url_buf), out);
+                } else {
+                    ExtractHttpUrlsFromText(ReadTextFileUtf8(wp), out);
+                }
+            }
+            GlobalUnlock(stg.hGlobal);
+        }
+        ReleaseStgMedium(&stg);
+    }
+}
+
+// Native OLE drop target registered on the main window so links dragged from
+// Chrome/Edge/Firefox (or .url/.txt lists from Explorer) can be dropped onto
+// ODM even though Ultralight does not register its own IDropTarget.
+class ODMLinkDropTarget : public IDropTarget {
+public:
+    explicit ODMLinkDropTarget(ODMApp* app) : app_(app) {}
+
+    void Detach() { app_ = nullptr; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+        if (n == 0) delete this;
+        return n;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL,
+                                        DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_INVALIDARG;
+        hovering_ = false;
+        // Never accept our own outgoing file drag back onto ODM's window.
+        if (!app_ || app_->IsFileDragActive()) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        std::vector<std::string> urls;
+        ExtractUrlsFromDataObject(pDataObj, urls, /*peek_only=*/true);
+        if (!urls.empty()) {
+            hovering_ = true;
+            app_->OnLinkDragHover(true);
+            *pdwEffect = (*pdwEffect & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_LINK;
+        } else {
+            *pdwEffect = DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_INVALIDARG;
+        if (!app_ || app_->IsFileDragActive() || !hovering_) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        *pdwEffect = (*pdwEffect & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_LINK;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        if (hovering_ && app_) {
+            app_->OnLinkDragHover(false);
+        }
+        hovering_ = false;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL,
+                                   DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_INVALIDARG;
+        const bool was_hovering = hovering_;
+        hovering_ = false;
+        if (was_hovering && app_) app_->OnLinkDragHover(false);
+        if (!app_ || app_->IsFileDragActive()) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        std::vector<std::string> urls;
+        ExtractUrlsFromDataObject(pDataObj, urls, /*peek_only=*/false);
+        if (!urls.empty()) {
+            *pdwEffect = (*pdwEffect & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_LINK;
+            app_->OnDroppedUrls(urls);
+        } else {
+            *pdwEffect = DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+private:
+    LONG    ref_count_ = 1;
+    ODMApp* app_       = nullptr;
+    bool    hovering_  = false;
+};
 #endif // _WIN32
+
+// Map a filename/job_type to its category subfolder name (matching
+// getFileCategory() in assets/app.js). Returns "" for uncategorized files.
+static std::string CategorySubfolderFor(const std::string& filename,
+                                        const std::string& job_type) {
+    std::string ext;
+    const size_t dot = filename.find_last_of('.');
+    if (dot != std::string::npos && dot + 1 < filename.size()) {
+        ext = filename.substr(dot + 1);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    }
+    auto in = [&](std::initializer_list<const char*> list) {
+        for (const char* s : list) {
+            if (ext == s) return true;
+        }
+        return false;
+    };
+    if (in({"mp3", "wav", "flac", "ogg", "m4a", "aac", "wma"})) return "Music";
+    if (in({"zip", "rar", "7z", "tar", "gz", "bz2", "zipx"}))   return "Compressed";
+    if (in({"mp4", "mkv", "avi", "mov", "flv", "wmv", "webm", "m4v"})) return "Videos";
+    if (in({"exe", "msi", "bat", "sh", "app", "dmg", "bin", "com"}))   return "Programs";
+    if (in({"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "odt", "csv"})) return "Documents";
+    if (in({"apk"})) return "APKs";
+    if (in({"png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "tiff"})) return "Images";
+    if (job_type == "hls" || job_type == "dash" ||
+        job_type == "ytdlp" || job_type == "ytdlp-direct") {
+        return "Videos";
+    }
+    return {};
+}
 
 ODMApp::ODMApp(bool start_minimized) {
     using namespace ultralight;
@@ -1015,6 +1362,15 @@ ODMApp::ODMApp(bool start_minimized) {
         // its click notifications are always delivered (AppCore's run loop does
         // not reliably dispatch WM_APP-range messages to the main window).
         tray_thread_ = std::thread(TrayThreadMain);
+
+        // Register a native OLE IDropTarget so links dragged from external
+        // browsers (or .url/.txt files from Explorer) can be dropped onto ODM.
+        auto* dt = new ODMLinkDropTarget(this);
+        if (SUCCEEDED(RegisterDragDrop(hwnd, dt))) {
+            drop_target_ = dt;
+        } else {
+            dt->Release();
+        }
     }
 #endif
 
@@ -1061,6 +1417,13 @@ ODMApp::~ODMApp() {
     // app down without one, so no detached worker can post into a dying app.
     mail_->Close();
 #if defined(_WIN32)
+    if (drop_target_) {
+        auto* dt = static_cast<ODMLinkDropTarget*>(drop_target_);
+        dt->Detach();
+        if (hwnd_) RevokeDragDrop(static_cast<HWND>(hwnd_));
+        dt->Release();
+        drop_target_ = nullptr;
+    }
     // Ensure the tray thread has exited (normally it stops during OnClose).
     if (tray_thread_.joinable()) {
         if (g_tray_tid) PostThreadMessageW(g_tray_tid, WM_QUIT, 0, 0);
@@ -1076,6 +1439,13 @@ void ODMApp::Run() { app_->Run(); }
 
 void ODMApp::OnClose(ultralight::Window*) {
 #if defined(_WIN32)
+    if (drop_target_) {
+        auto* dt = static_cast<ODMLinkDropTarget*>(drop_target_);
+        dt->Detach();
+        if (hwnd_) RevokeDragDrop(static_cast<HWND>(hwnd_));
+        dt->Release();
+        drop_target_ = nullptr;
+    }
     // Stop the tray thread (it removes the icon as it exits) and join it.
     if (tray_thread_.joinable()) {
         if (g_tray_tid) PostThreadMessageW(g_tray_tid, WM_QUIT, 0, 0);
@@ -1260,6 +1630,14 @@ void ODMApp::OnDOMReady(ultralight::View* caller,
         BindJSCallback(&ODMApp::JS_VerifyChecksum);
     global["StartFileDrag"] =
         BindJSCallbackWithRetval(&ODMApp::JS_StartFileDrag);
+    global["ReadClipboardText"] =
+        BindJSCallbackWithRetval(&ODMApp::JS_ReadClipboardText);
+    global["PickTextFile"] =
+        BindJSCallbackWithRetval(&ODMApp::JS_PickTextFile);
+    global["MoveRenameFile"] =
+        BindJSCallbackWithRetval(&ODMApp::JS_MoveRenameFile);
+    global["NotifyComplete"] =
+        BindJSCallback(&ODMApp::JS_NotifyComplete);
     global["OpenReleasesPage"] =
         BindJSCallbackWithRetval(&ODMApp::JS_OpenReleasesPage);
     global["InstallUpdate"] =
@@ -1436,18 +1814,36 @@ void ODMApp::BeginDownload(std::shared_ptr<JobSlot> slot,
     const std::string derived_name =
         suggested_name.empty() ? name_from_url() : suggested_name;
 
+    auto apply_category_dir = [&](fs::path base_dir) -> fs::path {
+        if (!categorize_folders_) return base_dir;
+        const std::string sub = CategorySubfolderFor(derived_name, job_type);
+        if (sub.empty()) return base_dir;
+        // Avoid double-nesting (e.g. .../Videos/Videos) when the configured
+        // folder is already named after this category.
+        std::string tail = base_dir.filename().u8string();
+        if (tail.empty()) tail = base_dir.parent_path().filename().u8string();
+        std::string tail_low = tail, sub_low = sub;
+        std::transform(tail_low.begin(), tail_low.end(), tail_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::transform(sub_low.begin(), sub_low.end(), sub_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (tail_low == sub_low) return base_dir;
+        return base_dir / fs::u8path(sub);
+    };
+
     std::error_code ec;
     if (out_path.empty()) {
-        // Default to <OS Downloads>/DownloadManager/<name>. The folder is
-        // created below via create_directories. If the OS Downloads folder
-        // itself is unavailable we bail out with a clear error instead of
-        // silently writing to some arbitrary fallback location.
+        // Default to <OS Downloads>/DownloadManager[/<Category>]/<name>. The
+        // folder is created below via create_directories. If the OS Downloads
+        // folder itself is unavailable we bail out with a clear error instead
+        // of silently writing to some arbitrary fallback location.
         std::string dl_folder = GetDownloadsFolder();
         if (dl_folder.empty()) {
             PostJS("UI.onStatus('Could not resolve the OS Downloads folder.');");
             return;
         }
-        out_path = (fs::u8path(dl_folder) / "DownloadManager" / fs::u8path(derived_name)).u8string();
+        fs::path base_dir = apply_category_dir(fs::u8path(dl_folder) / "DownloadManager");
+        out_path = (base_dir / fs::u8path(derived_name)).u8string();
     } else {
         // Directory intent must NOT depend on the disk state alone: a
         // deleted custom folder (Options) previously failed is_directory()
@@ -1456,8 +1852,10 @@ void ODMApp::BeginDownload(std::shared_ptr<JobSlot> slot,
         // marks folder paths with a trailing separator, so treat "existing
         // directory OR trailing separator" as a folder and recreate it.
         const char back = out_path.back();
-        if (fs::is_directory(fs::u8path(out_path), ec) || back == '\\' || back == '/')
-            out_path = (fs::u8path(out_path) / fs::u8path(derived_name)).u8string();
+        if (fs::is_directory(fs::u8path(out_path), ec) || back == '\\' || back == '/') {
+            fs::path base_dir = apply_category_dir(fs::u8path(out_path));
+            out_path = (base_dir / fs::u8path(derived_name)).u8string();
+        }
     }
     // Ensure the destination directory exists so CreateFile can't fail with
     // "Cannot open output file" for a not-yet-created parent folder.
@@ -1964,6 +2362,8 @@ void ODMApp::JS_ApplySettings(const ultralight::JSObject&,
     if (args.size() >= 5 && args[4].IsBoolean())
         SetStartWithWindows(args[4].ToBoolean());
 #endif
+    if (args.size() >= 6 && args[5].IsBoolean())
+        categorize_folders_ = args[5].ToBoolean();
 }
 
 ultralight::JSValue
@@ -2903,6 +3303,206 @@ void ODMApp::RunNativeFileDrag(const std::vector<std::wstring>& wpaths) {
 #else
     (void)wpaths;
 #endif
+}
+
+ultralight::JSValue
+ODMApp::JS_ReadClipboardText(const ultralight::JSObject&,
+                             const ultralight::JSArgs&) {
+#if defined(_WIN32)
+    std::string result;
+    if (OpenClipboard(static_cast<HWND>(hwnd_))) {
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            result = ReadGlobalWideAsUtf8(h);
+        } else {
+            HANDLE ha = GetClipboardData(CF_TEXT);
+            if (ha) result = ReadGlobalAnsiAsUtf8(ha);
+        }
+        CloseClipboard();
+    }
+    return ultralight::JSValue(result.c_str());
+#else
+    return ultralight::JSValue("");
+#endif
+}
+
+ultralight::JSValue
+ODMApp::JS_PickTextFile(const ultralight::JSObject&,
+                        const ultralight::JSArgs&) {
+#if defined(_WIN32)
+    wchar_t buf[MAX_PATH] = {0};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize  = sizeof(ofn);
+    ofn.hwndOwner    = static_cast<HWND>(hwnd_);
+    ofn.lpstrFile    = buf;
+    ofn.nMaxFile     = MAX_PATH;
+    ofn.lpstrTitle   = L"Import URL list (.txt)";
+    ofn.lpstrFilter  = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.nFilterIndex = 1;
+    ofn.Flags        = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return ultralight::JSValue("");
+    std::string text = ReadTextFileUtf8(buf);
+    return ultralight::JSValue(text.c_str());
+#else
+    return ultralight::JSValue("");
+#endif
+}
+
+ultralight::JSValue
+ODMApp::JS_MoveRenameFile(const ultralight::JSObject&,
+                          const ultralight::JSArgs& args) {
+    auto reply = [](bool ok, const std::string& path,
+                    const std::string& name, const std::string& err) {
+        std::ostringstream json;
+        json << "{\"ok\":" << (ok ? "true" : "false")
+             << ",\"path\":\"" << JsonEsc(path) << "\""
+             << ",\"name\":\"" << JsonEsc(name) << "\""
+             << ",\"error\":\"" << JsonEsc(err) << "\"}";
+        return ultralight::JSValue(json.str().c_str());
+    };
+
+    if (args.size() < 2 || !args[0].IsString() || !args[1].IsString())
+        return reply(false, "", "", "Invalid arguments.");
+
+    const std::string old_path = ToStdStr(args[0].ToString());
+    std::string new_name = ToStdStr(args[1].ToString());
+    std::string new_dir;
+    if (args.size() >= 3 && args[2].IsString())
+        new_dir = ToStdStr(args[2].ToString());
+
+    auto trim = [](std::string s) {
+        const size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string();
+        const size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
+    new_name = trim(new_name);
+    new_dir  = trim(new_dir);
+
+    if (old_path.empty())
+        return reply(false, "", "", "File path is not available.");
+    if (new_name.empty() || new_name == "." || new_name == "..")
+        return reply(false, "", "", "Please enter a valid file name.");
+    for (unsigned char c : new_name) {
+        if (c < 0x20 || c == '<' || c == '>' || c == ':' || c == '"' ||
+            c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+            return reply(false, "", "",
+                         "File name contains invalid characters (< > : \" / \\ | ? *).");
+        }
+    }
+
+#if defined(_WIN32)
+    // Refuse moving a file owned by an active download job.
+    std::wstring w_old = Utf8ToWide(old_path);
+    std::replace(w_old.begin(), w_old.end(), L'/', L'\\');
+    for (const auto& kv : jobs_) {
+        if (!kv.second || !kv.second->IsRunning() || kv.second->out_path.empty())
+            continue;
+        std::wstring w_active = Utf8ToWide(kv.second->out_path);
+        std::replace(w_active.begin(), w_active.end(), L'/', L'\\');
+        if (CompareStringOrdinal(w_old.c_str(), -1, w_active.c_str(), -1, TRUE) == CSTR_EQUAL) {
+            return reply(false, "", "", "Pause the download before moving or renaming.");
+        }
+    }
+
+    std::error_code ec;
+    const fs::path src_path = fs::u8path(old_path);
+    if (!fs::exists(src_path, ec) || fs::is_directory(src_path, ec))
+        return reply(false, "", "", "File does not exist on disk.");
+
+    fs::path dst_dir = new_dir.empty() ? src_path.parent_path() : fs::u8path(new_dir);
+    if (dst_dir.empty())
+        return reply(false, "", "", "Destination folder is invalid.");
+
+    fs::create_directories(dst_dir, ec);
+    if (ec || !fs::is_directory(dst_dir, ec))
+        return reply(false, "", "", "Could not access or create destination folder.");
+
+    const fs::path dst_path = dst_dir / fs::u8path(new_name);
+    std::wstring w_dst = dst_path.wstring();
+    std::replace(w_dst.begin(), w_dst.end(), L'/', L'\\');
+
+    // Exact same path: nothing to move.
+    if (w_old == w_dst)
+        return reply(true, dst_path.u8string(), new_name, "");
+
+    // Allow case-only renames on NTFS; reject overwriting another distinct file.
+    const bool same_ci =
+        CompareStringOrdinal(w_old.c_str(), -1, w_dst.c_str(), -1, TRUE) == CSTR_EQUAL;
+    if (!same_ci && fs::exists(dst_path, ec))
+        return reply(false, "", "", "A file with that name already exists in the destination folder.");
+
+    // MOVEFILE_COPY_ALLOWED handles both atomic same-volume renames and
+    // cross-drive moves (e.g. C:\Downloads -> D:\Videos).
+    if (!MoveFileExW(w_old.c_str(), w_dst.c_str(), MOVEFILE_COPY_ALLOWED)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION)
+            return reply(false, "", "", "File is currently open in another program.");
+        if (err == ERROR_ACCESS_DENIED)
+            return reply(false, "", "", "Access denied when moving the file.");
+        return reply(false, "", "", "Could not move or rename the file.");
+    }
+
+    const std::string final_path = dst_path.u8string();
+    return reply(true, final_path, new_name, "");
+#else
+    return reply(false, "", "", "Not supported on this platform.");
+#endif
+}
+
+void ODMApp::JS_NotifyComplete(const ultralight::JSObject&,
+                               const ultralight::JSArgs& args) {
+#if defined(_WIN32)
+    std::string title = "Download Complete";
+    std::string body;
+    bool show_toast = true;
+    bool play_sound = true;
+    if (args.size() >= 1 && args[0].IsString()) title = ToStdStr(args[0].ToString());
+    if (args.size() >= 2 && args[1].IsString()) body  = ToStdStr(args[1].ToString());
+    if (args.size() >= 3 && args[2].IsBoolean()) show_toast = args[2].ToBoolean();
+    if (args.size() >= 4 && args[3].IsBoolean()) play_sound = args[3].ToBoolean();
+
+    if (show_toast && g_tray_wnd && g_tray_added) {
+        auto* payload = new TrayNotifyPayload{Utf8ToWide(title), Utf8ToWide(body)};
+        if (!PostMessageW(g_tray_wnd, WM_ODM_TRAY_NOTIFY, 0,
+                          reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    }
+    if (play_sound) {
+        if (!PlaySoundW(L"Notification.Default", nullptr,
+                        SND_ALIAS | SND_ASYNC | SND_NODEFAULT)) {
+            MessageBeep(MB_ICONASTERISK);
+        }
+    }
+#else
+    (void)args;
+#endif
+}
+
+void ODMApp::OnLinkDragHover(bool hovering) {
+    std::ostringstream js;
+    js << "if (window.UI && UI.onLinkDragHover) UI.onLinkDragHover("
+       << (hovering ? "true" : "false") << ");";
+    PostJS(js.str());
+}
+
+void ODMApp::OnDroppedUrls(const std::vector<std::string>& urls) {
+    if (urls.empty()) return;
+    PostNativeTask([this, urls]() {
+        BringWindowToFront();
+        std::ostringstream json;
+        json << "[";
+        for (size_t i = 0; i < urls.size(); ++i) {
+            if (i > 0) json << ",";
+            json << "\"" << JsonEsc(urls[i]) << "\"";
+        }
+        json << "]";
+        std::ostringstream js;
+        js << "if (window.UI && UI.onDroppedUrls) UI.onDroppedUrls('"
+           << EscapeJS(json.str()) << "');";
+        PostJS(js.str());
+    });
 }
 
 // --- Engine callbacks ------------------------------------------------------

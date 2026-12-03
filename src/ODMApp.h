@@ -125,6 +125,21 @@ private:
     // Schedules SHDoDragDrop on the next OnUpdate tick (never inside JS).
     ultralight::JSValue JS_StartFileDrag(const ultralight::JSObject& thisObj,
                                          const ultralight::JSArgs& args);
+    // Read plain text from the OS clipboard (Ultralight on file:// blocks
+    // navigator.clipboard.readText()).
+    ultralight::JSValue JS_ReadClipboardText(const ultralight::JSObject& thisObj,
+                                             const ultralight::JSArgs& args);
+    // Native open-file dialog for importing a .txt batch URL list.
+    ultralight::JSValue JS_PickTextFile(const ultralight::JSObject& thisObj,
+                                        const ultralight::JSArgs& args);
+    // Physically rename and/or move a downloaded file on disk (supports
+    // cross-drive moves via MoveFileExW with MOVEFILE_COPY_ALLOWED).
+    ultralight::JSValue JS_MoveRenameFile(const ultralight::JSObject& thisObj,
+                                          const ultralight::JSArgs& args);
+    // Show a native Windows tray toast notification and/or play the completion
+    // sound when a download finishes.
+    void JS_NotifyComplete(const ultralight::JSObject& thisObj,
+                           const ultralight::JSArgs& args);
 
     // One independent download slot per active job, so several jobs can run
     // simultaneously and any individual job can be paused without stopping
@@ -225,17 +240,23 @@ private:
     ultralight::RefPtr<ultralight::Overlay> overlay_;
 
     std::map<std::string, std::shared_ptr<JobSlot>> jobs_;
-    int      part_count_  = 8;
-    uint64_t threshold_   = 1 * 1024 * 1024;
-    uint64_t speed_limit_ = 0;
+    int      part_count_         = 8;
+    uint64_t threshold_          = 1 * 1024 * 1024;
+    uint64_t speed_limit_        = 0;
+    bool     categorize_folders_ = false;
     ultralight::RefPtr<ultralight::JSContext> js_ctx_;
 
     // Localhost bridge to the browser extension (127.0.0.1:47923).
     BridgeServer bridge_;
-    void*        hwnd_ = nullptr;   // cached native window handle (Windows)
+    void*        hwnd_ = nullptr;        // cached native window handle (Windows)
+    void*        drop_target_ = nullptr; // registered IDropTarget* (Windows)
     bool         file_drag_active_ = false;
 
     void RunNativeFileDrag(const std::vector<std::wstring>& wpaths);
+    void OnDroppedUrls(const std::vector<std::string>& urls);
+    void OnLinkDragHover(bool hovering);
+    bool IsFileDragActive() const { return file_drag_active_; }
+    friend class ODMLinkDropTarget;
 
     // Dedicated thread owning the system-tray icon and its message loop.
     std::thread  tray_thread_;

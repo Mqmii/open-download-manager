@@ -5,6 +5,10 @@
 let downloads = [];
 let selectedId = null;
 let activeCategory = 'all';
+// When viewing a specific queue in the sidebar ('main' or a custom queue id),
+// activeQueueId is non-null and takes precedence over activeCategory.
+let activeQueueId = null;
+let customQueues = [];
 // Native OS drag-out state for finished rows in the table.
 let rowDrag = null;
 let suppressRowClickUntil = 0;
@@ -29,6 +33,7 @@ let updateInstalling = false;
 const el = {
   // Toolbar Buttons
   tbAddUrl:   document.getElementById('tb-add-url'),
+  tbBatchUrl: document.getElementById('tb-batch-url'),
   tbResume:   document.getElementById('tb-resume'),
   tbStop:     document.getElementById('tb-stop'),
   tbStopAll:  document.getElementById('tb-stop-all'),
@@ -40,12 +45,25 @@ const el = {
   updatePillText: document.getElementById('update-pill-text'),
 
   // Search and Table
-  searchInput:  document.getElementById('search-input'),
-  tableBody:    document.getElementById('table-body'),
-  selectAll:    document.getElementById('th-select-all'),
+  searchInput:    document.getElementById('search-input'),
+  downloadsTable: document.getElementById('downloads-table'),
+  tableBody:      document.getElementById('table-body'),
+  selectAll:      document.getElementById('th-select-all'),
   
   // Sidebar
   categoryItems: document.querySelectorAll('.category-item'),
+  queueList:     document.getElementById('queue-list'),
+  btnNewQueue:   document.getElementById('btn-new-queue'),
+
+  // Queue Control Bar
+  queueBar:        document.getElementById('queue-bar'),
+  queueBarTitle:   document.getElementById('queue-bar-title'),
+  queueBarMeta:    document.getElementById('queue-bar-meta'),
+  queueConcWrap:   document.getElementById('queue-conc-wrap'),
+  queueConcSelect: document.getElementById('queue-conc-select'),
+  queueStartBtn:   document.getElementById('queue-start-btn'),
+  queueStopBtn:    document.getElementById('queue-stop-btn'),
+  queueDeleteBtn:  document.getElementById('queue-delete-btn'),
   
   // Status Bar
   statusMsg:    document.getElementById('status-message'),
@@ -76,8 +94,11 @@ const el = {
   optSaveBtn:     document.getElementById('options-save-btn'),
   optPathInput:   document.getElementById('opt-download-path'),
   optBrowseBtn:   document.getElementById('opt-browse-btn'),
-  optStartupToggle: document.getElementById('opt-startup-toggle'),
-  optConcurrent:  document.getElementById('opt-concurrent'),
+  optStartupToggle:    document.getElementById('opt-startup-toggle'),
+  optCatFoldersToggle: document.getElementById('opt-cat-folders-toggle'),
+  optNotifyToggle:     document.getElementById('opt-notify-toggle'),
+  optSoundToggle:      document.getElementById('opt-sound-toggle'),
+  optConcurrent:       document.getElementById('opt-concurrent'),
   optConcurrentVal: document.getElementById('opt-concurrent-val'),
   optConnections: document.getElementById('opt-connections'),
   optConnVal:     document.getElementById('opt-connections-val'),
@@ -116,6 +137,53 @@ const el = {
   ddPartTbody:  document.getElementById('dd-part-tbody'),
   ddPause:      document.getElementById('dd-pause'),
   ddClose:      document.getElementById('dd-close'),
+
+  // Batch Download Modal
+  batchModal:          document.getElementById('batch-modal'),
+  batchModalClose:     document.getElementById('batch-modal-close'),
+  batchCancelBtn:      document.getElementById('batch-cancel-btn'),
+  batchStartBtn:       document.getElementById('batch-start-btn'),
+  batchUrls:           document.getElementById('batch-urls'),
+  batchPasteBtn:       document.getElementById('batch-paste-btn'),
+  batchImportBtn:      document.getElementById('batch-import-btn'),
+  batchClearBtn:       document.getElementById('batch-clear-btn'),
+  batchPatternUrl:     document.getElementById('batch-pattern-url'),
+  batchFrom:           document.getElementById('batch-from'),
+  batchTo:             document.getElementById('batch-to'),
+  batchPad:            document.getElementById('batch-pad'),
+  batchStep:           document.getElementById('batch-step'),
+  batchPatternPreview: document.getElementById('batch-pattern-preview'),
+  batchFolder:         document.getElementById('batch-folder'),
+  batchBrowseBtn:      document.getElementById('batch-browse-btn'),
+  batchQueueSelect:    document.getElementById('batch-queue-select'),
+  batchCountLabel:     document.getElementById('batch-count-label'),
+  batchPaneList:       document.getElementById('batch-pane-list'),
+  batchPaneSequence:   document.getElementById('batch-pane-sequence'),
+
+  // Move / Rename Modal
+  renameModal:      document.getElementById('rename-modal'),
+  renameModalClose: document.getElementById('rename-modal-close'),
+  renameCancelBtn:  document.getElementById('rename-cancel-btn'),
+  renameSaveBtn:    document.getElementById('rename-save-btn'),
+  renameNameInput:  document.getElementById('rename-name-input'),
+  renameDirInput:   document.getElementById('rename-dir-input'),
+  renameBrowseBtn:  document.getElementById('rename-browse-btn'),
+  renameError:      document.getElementById('rename-error'),
+
+  // Queue Picker / New Queue Modal
+  queueModal:         document.getElementById('queue-modal'),
+  queueModalTitle:    document.getElementById('queue-modal-title'),
+  queueModalClose:    document.getElementById('queue-modal-close'),
+  queueModalCancel:   document.getElementById('queue-modal-cancel'),
+  queueModalConfirm:  document.getElementById('queue-modal-confirm'),
+  queuePickSection:   document.getElementById('queue-pick-section'),
+  queuePickSelect:    document.getElementById('queue-pick-select'),
+  queueCreateSection: document.getElementById('queue-create-section'),
+  queueNewName:       document.getElementById('queue-new-name'),
+  queueNewConc:       document.getElementById('queue-new-conc'),
+
+  // Drop-in URL Overlay
+  linkDropOverlay: document.getElementById('link-drop-overlay'),
 };
 
 // SVG File Icons based on category
@@ -133,8 +201,10 @@ const ICONS = {
 // Initial Load
 function init() {
   loadData();
+  loadQueues();
   loadOptions();
   setupEventListeners();
+  renderQueueSidebar();
   renderTable();
   updateToolbarState();
   initDiskWidget();
@@ -520,7 +590,7 @@ function patchActiveRow(dl) {
       fill,
       stat0: stats[0],
       stat1: stats[1],
-      timeCell: tr.children[4] || null
+      timeCell: tr.querySelector('.col-time') || tr.children[4] || null
     };
     _activeRowCache.set(dl.id, c);
   }
@@ -587,35 +657,178 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+// ---- Sorting helpers (Name, Size, Status, Time Left, Last Modification) ----
+function parseSizeToBytes(str) {
+  if (!str) return -1;
+  const m = /^\s*([\d.,]+)\s*(B|KB|MB|GB|TB)\b/i.exec(String(str));
+  if (!m) return -1;
+  const val = parseFloat(m[1].replace(',', '.'));
+  if (!Number.isFinite(val)) return -1;
+  const mult = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824, TB: 1099511627776 };
+  return val * (mult[m[2].toUpperCase()] || 1);
+}
+
+function parseTimeLeftToSec(str) {
+  if (!str) return Number.MAX_SAFE_INTEGER;
+  const s = String(str).trim().toLowerCase();
+  if (s === '0s' || s === '0 s') return 0;
+  let total = 0;
+  let matched = false;
+  const re = /(\d+)\s*([hms])/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    matched = true;
+    const n = parseInt(m[1], 10);
+    if (m[2] === 'h') total += n * 3600;
+    else if (m[2] === 'm') total += n * 60;
+    else total += n;
+  }
+  if (matched) return total;
+  if (s.includes('queued')) return Number.MAX_SAFE_INTEGER - 2;
+  if (s.includes('connect') || s.includes('resum')) return Number.MAX_SAFE_INTEGER - 3;
+  return Number.MAX_SAFE_INTEGER;
+}
+
+function parseDateToMs(dl) {
+  if (dl && typeof dl.lastModifiedTs === 'number' && Number.isFinite(dl.lastModifiedTs)) {
+    return dl.lastModifiedTs;
+  }
+  const s = dl && dl.lastModified ? String(dl.lastModified).trim() : '';
+  if (!s) return 0;
+  // DD.MM.YYYY HH:MM:SS (e.g. Turkish/European Windows locale)
+  const eu = /^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(s);
+  if (eu) {
+    return new Date(
+      parseInt(eu[3], 10),
+      parseInt(eu[2], 10) - 1,
+      parseInt(eu[1], 10),
+      parseInt(eu[4] || '0', 10),
+      parseInt(eu[5] || '0', 10),
+      parseInt(eu[6] || '0', 10)
+    ).getTime();
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+const STATUS_SORT_ORDER = {
+  downloading: 0,
+  queued: 1,
+  stopped: 2,
+  failed: 3,
+  finished: 4
+};
+
+function getFilteredDownloads() {
+  const filterText = el.searchInput ? el.searchInput.value.trim().toLowerCase() : '';
+  let list;
+
+  if (activeQueueId) {
+    if (activeQueueId === 'main') {
+      // Main queue view: active main-queue downloads first, then queued items
+      // in exact pendingStarts priority order.
+      const qIds = new Set(pendingStarts.map(q => q.id));
+      const activeMain = downloads.filter(
+        dl => dl.status === 'downloading' && !dl.queueId);
+      const waitingMain = [];
+      pendingStarts.forEach(entry => {
+        const d = downloads.find(x => x.id === entry.id);
+        if (d) waitingMain.push(d);
+      });
+      const restQueued = downloads.filter(
+        dl => dl.status === 'queued' && !dl.queueId && !qIds.has(dl.id));
+      list = [...activeMain, ...waitingMain, ...restQueued];
+    } else {
+      const q = customQueues.find(x => x.id === activeQueueId);
+      if (q) {
+        const byId = new Map(downloads.map(d => [d.id, d]));
+        list = q.items.map(id => byId.get(id)).filter(Boolean);
+      } else {
+        list = [];
+      }
+    }
+    if (filterText) {
+      list = list.filter(dl =>
+        dl.name.toLowerCase().includes(filterText) ||
+        dl.url.toLowerCase().includes(filterText));
+    }
+  } else {
+    list = downloads.filter(dl => {
+      const matchSearch = !filterText ||
+        dl.name.toLowerCase().includes(filterText) ||
+        dl.url.toLowerCase().includes(filterText);
+      if (!matchSearch) return false;
+      if (activeCategory === 'all') return true;
+      if (activeCategory === 'unfinished') return dl.status !== 'finished';
+      if (activeCategory === 'finished') return dl.status === 'finished';
+      return getFileCategory(dl.name) === activeCategory;
+    });
+  }
+
+  // Apply column sorting when active (kept explicit so queue views stay in
+  // exact priority order unless the user clicks a column header).
+  if (viewPrefs && viewPrefs.sortKey) {
+    const key = viewPrefs.sortKey;
+    const mult = viewPrefs.sortDir === 'desc' ? -1 : 1;
+    list = list.slice().sort((a, b) => {
+      let cmp = 0;
+      if (key === 'name') {
+        cmp = String(a.name || '').localeCompare(String(b.name || ''), undefined, {
+          numeric: true, sensitivity: 'base'
+        });
+      } else if (key === 'size') {
+        cmp = parseSizeToBytes(a.size) - parseSizeToBytes(b.size);
+      } else if (key === 'status') {
+        const sa = STATUS_SORT_ORDER[a.status] ?? 99;
+        const sb = STATUS_SORT_ORDER[b.status] ?? 99;
+        cmp = sa - sb;
+      } else if (key === 'timeLeft') {
+        cmp = parseTimeLeftToSec(a.timeLeft) - parseTimeLeftToSec(b.timeLeft);
+      } else if (key === 'lastModified') {
+        cmp = parseDateToMs(a) - parseDateToMs(b);
+      }
+      return cmp * mult;
+    });
+  }
+
+  return list;
+}
+
+function updateSortHeaderIndicators() {
+  if (!el.downloadsTable) return;
+  el.downloadsTable.querySelectorAll('th.sortable-th').forEach(th => {
+    const k = th.getAttribute('data-sort');
+    th.classList.remove('sorted-asc', 'sorted-desc');
+    if (viewPrefs && viewPrefs.sortKey === k) {
+      th.classList.add(viewPrefs.sortDir === 'desc' ? 'sorted-desc' : 'sorted-asc');
+    }
+  });
+}
+
 // Render Table Rows
 function renderTable() {
   _activeRowCache.clear();
+  updateSortHeaderIndicators();
+  if (typeof renderQueueBar === 'function') renderQueueBar();
+  if (typeof renderQueueSidebar === 'function') renderQueueSidebar();
+
   const filterText = el.searchInput.value.trim().toLowerCase();
-  
-  // Filter based on search input and active category sidebar selection
-  const filtered = downloads.filter(dl => {
-    // Search match
-    const matchSearch = dl.name.toLowerCase().includes(filterText) || dl.url.toLowerCase().includes(filterText);
-    
-    if (!matchSearch) return false;
-    
-    // Category match
-    if (activeCategory === 'all') return true;
-    if (activeCategory === 'unfinished') return dl.status !== 'finished';
-    if (activeCategory === 'finished') return dl.status === 'finished';
-    
-    return getFileCategory(dl.name) === activeCategory;
-  });
+  const filtered = getFilteredDownloads();
   
   // Empty state handling
   if (filtered.length === 0) {
+    const emptyDesc = filterText
+      ? 'No search results match your query.'
+      : activeQueueId
+      ? 'No downloads in this queue yet. Right-click a download and choose "Add to Queue…".'
+      : 'Click "Add URL" to start a new download.';
     el.tableBody.innerHTML = `
       <tr class="empty-row">
         <td colspan="6">
           <div class="empty-state">
             <svg viewBox="0 0 24 24" class="empty-icon"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
             <p class="empty-title">No Downloads Found</p>
-            <p class="empty-desc">${filterText ? 'No search results match your query.' : 'Click "Add URL" to start a new download.'}</p>
+            <p class="empty-desc">${escapeHtml(emptyDesc)}</p>
           </div>
         </td>
       </tr>
@@ -638,6 +851,13 @@ function renderTable() {
     // nothing else can ever reach the CSS.
     const pct = Number(dl.pct) || 0;
 
+    // Queue position & priority arrows for queued rows
+    const qPos = typeof getQueuePosition === 'function' ? getQueuePosition(dl.id) : 0;
+    const qMoveBtns = qPos > 0
+      ? `<button class="row-action-btn" type="button" data-row-action="queue-up" data-id="${id}" title="Move up in queue"><svg viewBox="0 0 24 24"><polygon points="12 6 20 16 4 16 12 6"></polygon></svg></button>` +
+        `<button class="row-action-btn" type="button" data-row-action="queue-down" data-id="${id}" title="Move down in queue"><svg viewBox="0 0 24 24"><polygon points="4 8 20 8 12 18 4 8"></polygon></svg></button>`
+      : '';
+
     // Per-row inline Pause / Resume button
     const canPause = dl.status === 'downloading' || dl.status === 'queued';
     const canResume = dl.status === 'stopped' || dl.status === 'failed';
@@ -657,8 +877,10 @@ function renderTable() {
       hashBadge = `<span class="hash-badge verifying">Verifying…</span>`;
     }
 
+    const qPosTag = qPos > 0 ? `<span class="row-queue-pos">#${qPos}</span>` : '';
+
     // Status text format
-    let statusHTML = `<div class="status-cell-wrap"><span class="status-badge ${status}">${escapeHtml(capitalize(dl.status))}</span>${rowActionBtn}</div>`;
+    let statusHTML = `<div class="status-cell-wrap"><span class="status-badge ${status}">${escapeHtml(capitalize(dl.status))}${qPosTag}</span>${qMoveBtns}${rowActionBtn}</div>`;
 
     const rowClasses = [];
     if (isSelected) rowClasses.push('selected');
@@ -687,10 +909,10 @@ function renderTable() {
             </div>
           </div>
         </td>
-        <td>${escapeHtml(dl.size)}</td>
-        <td>${statusHTML}</td>
-        <td>${escapeHtml(dl.timeLeft || '--')}</td>
-        <td>${escapeHtml(dl.lastModified)}</td>
+        <td class="col-size">${escapeHtml(dl.size)}</td>
+        <td class="col-status">${statusHTML}</td>
+        <td class="col-time">${escapeHtml(dl.timeLeft || '--')}</td>
+        <td class="col-modified">${escapeHtml(dl.lastModified)}</td>
       </tr>
     `;
   }).join('');
@@ -807,7 +1029,7 @@ function setupEventListeners() {
       return;
     }
 
-    // Per-row Pause / Resume button click
+    // Per-row Pause / Resume / Queue-priority button click
     const actionBtn = e.target.closest('.row-action-btn');
     if (actionBtn) {
       e.stopPropagation();
@@ -817,6 +1039,8 @@ function setupEventListeners() {
         const action = actionBtn.getAttribute('data-row-action');
         if (action === 'pause') pauseDownload(dl);
         else if (action === 'resume') resumeDownload(dl);
+        else if (action === 'queue-up') moveInQueue(dl.id, -1);
+        else if (action === 'queue-down') moveInQueue(dl.id, 1);
         saveData();
         renderTable();
         updateToolbarState();
@@ -956,6 +1180,12 @@ function setupEventListeners() {
     tr.classList.add('selected');
     updateToolbarState();
 
+    // Show Move Up / Move Down items only when this row is currently queued.
+    const isQueued = typeof getQueuePosition === 'function' && getQueuePosition(id) > 0;
+    el.contextMenu.querySelectorAll('.ctx-queue-only').forEach(node => {
+      node.style.display = isQueued ? '' : 'none';
+    });
+
     // Position and show menu
     el.contextMenu.style.display = 'flex';
 
@@ -1009,22 +1239,51 @@ function setupEventListeners() {
     handleContextMenuAction(action);
   });
   
+  // Sortable table column headers
+  if (el.downloadsTable) {
+    el.downloadsTable.querySelectorAll('th.sortable-th').forEach(th => {
+      th.addEventListener('click', () => {
+        const key = th.getAttribute('data-sort');
+        if (!key) return;
+        if (viewPrefs.sortKey === key) {
+          if (viewPrefs.sortDir === 'asc') viewPrefs.sortDir = 'desc';
+          else { viewPrefs.sortKey = ''; viewPrefs.sortDir = 'asc'; }
+        } else {
+          viewPrefs.sortKey = key;
+          viewPrefs.sortDir = (key === 'size' || key === 'lastModified') ? 'desc' : 'asc';
+        }
+        saveViewPrefs();
+        renderTable();
+      });
+    });
+  }
+
   // Sidebar Category Filter selection
   el.categoryItems.forEach(item => {
     item.addEventListener('click', () => {
       el.categoryItems.forEach(x => x.classList.remove('active'));
+      if (el.queueList) {
+        el.queueList.querySelectorAll('.category-item').forEach(x => x.classList.remove('active'));
+      }
       item.classList.add('active');
+      activeQueueId = null;
       activeCategory = item.getAttribute('data-category');
       selectedId = null;
       renderTable();
       updateToolbarState();
     });
   });
-  
+
   // Toolbar Buttons Actions
   el.tbAddUrl.addEventListener('click', () => {
     openModal();
   });
+
+  if (el.tbBatchUrl) {
+    el.tbBatchUrl.addEventListener('click', () => {
+      openBatchModal();
+    });
+  }
   
   el.tbResume.addEventListener('click', () => {
     resumeSelected();
@@ -1038,26 +1297,8 @@ function setupEventListeners() {
     stopAllDownloads();
   });
   
-  el.tbDelete.addEventListener('click', async () => {
-    // Checked rows take precedence (batch delete); otherwise the highlighted
-    // row. Mirrors updateToolbarState(), which enables this button for both.
-    const targets = getDeleteTargets();
-    if (targets.length === 0) return;
-    // Only ask about disk deletion for a download that actually finished:
-    // there the file is something the user may want to keep. An unfinished
-    // one leaves only a partial file, which deleteRows removes outright — no
-    // point asking whether to keep something unusable.
-    const canDeleteFromDisk = targets.some(dl => dl.path &&
-                                                 dl.status === 'finished');
-    if (canDeleteFromDisk) {
-      const label = targets.length === 1 ? targets[0].name
-                                         : `${targets.length} downloads`;
-      const choice = await uiDeleteChoice(label);
-      if (choice === 'cancel') return;
-      deleteSelected(choice === 'disk');
-    } else {
-      deleteSelected(false);
-    }
+  el.tbDelete.addEventListener('click', () => {
+    triggerToolbarDelete();
   });
   
   el.tbOptions.addEventListener('click', openOptionsModal);
@@ -1095,14 +1336,12 @@ function setupEventListeners() {
   el.modalCancel.addEventListener('click', closeModal);
   
   el.pasteBtn.addEventListener('click', async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        el.urlInput.value = text.trim();
-        requestUrlProbe();          // pasted a full URL — check it right away
-      }
-    } catch (e) {
-      showStatusToast('Clipboard access denied. Please paste manually (Ctrl+V).');
+    const text = await readClipboardText();
+    if (text) {
+      el.urlInput.value = text.trim();
+      requestUrlProbe();          // pasted a full URL — check it right away
+    } else {
+      showStatusToast('Clipboard is empty or unavailable.');
     }
   });
   
@@ -1144,18 +1383,48 @@ function setupEventListeners() {
   setupOptionsEventListeners();
   setupPropertiesEventListeners();
   setupDownloadDetailListeners();
+  setupBatchListeners();
+  setupRenameListeners();
+  setupQueueListeners();
+  setupKeyboardShortcuts();
+  setupHtmlDropFallback();
 }
 
-// ---- View menu (top nav): persisted layout toggles ----
-const DEFAULT_VIEW_PREFS = { compactRows: false, showDisk: true };
-let viewPrefs = { ...DEFAULT_VIEW_PREFS };
+// ---- View menu (top nav): persisted layout, column visibility & sorting ----
+const DEFAULT_VIEW_PREFS = {
+  compactRows: false,
+  showDisk: true,
+  sortKey: '',
+  sortDir: 'asc',
+  columns: {
+    size: true,
+    status: true,
+    timeLeft: true,
+    lastModified: true
+  }
+};
+let viewPrefs = {
+  ...DEFAULT_VIEW_PREFS,
+  columns: { ...DEFAULT_VIEW_PREFS.columns }
+};
+
+function saveViewPrefs() {
+  localStorage.setItem('odm_view', JSON.stringify(viewPrefs));
+}
 
 function loadViewPrefs() {
   try {
     const raw = localStorage.getItem('odm_view');
-    if (raw) viewPrefs = { ...DEFAULT_VIEW_PREFS, ...JSON.parse(raw) };
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      viewPrefs = {
+        ...DEFAULT_VIEW_PREFS,
+        ...parsed,
+        columns: { ...DEFAULT_VIEW_PREFS.columns, ...(parsed.columns || {}) }
+      };
+    }
   } catch (e) {
-    viewPrefs = { ...DEFAULT_VIEW_PREFS };
+    viewPrefs = { ...DEFAULT_VIEW_PREFS, columns: { ...DEFAULT_VIEW_PREFS.columns } };
   }
 }
 
@@ -1166,6 +1435,18 @@ function applyViewPrefs() {
     const key = item.getAttribute('data-toggle');
     item.classList.toggle('on', !!viewPrefs[key]);
   });
+  const cols = viewPrefs.columns || DEFAULT_VIEW_PREFS.columns;
+  if (el.downloadsTable) {
+    el.downloadsTable.classList.toggle('hide-col-size', cols.size === false);
+    el.downloadsTable.classList.toggle('hide-col-status', cols.status === false);
+    el.downloadsTable.classList.toggle('hide-col-time', cols.timeLeft === false);
+    el.downloadsTable.classList.toggle('hide-col-modified', cols.lastModified === false);
+  }
+  el.viewMenu.querySelectorAll('.view-col-toggle').forEach(item => {
+    const col = item.getAttribute('data-col');
+    item.classList.toggle('on', cols[col] !== false);
+  });
+  updateSortHeaderIndicators();
 }
 
 function setupViewMenu() {
@@ -1178,14 +1459,24 @@ function setupViewMenu() {
     el.viewMenu.classList.toggle('open');
   });
 
-  // Toggle an option; the menu stays open so several can be flipped in a row.
+  // Toggle a view option or table column; the menu stays open so several can be
+  // flipped in a row.
   el.viewMenu.addEventListener('click', (e) => {
     e.stopPropagation();
+    const colItem = e.target.closest('.view-col-toggle');
+    if (colItem) {
+      const col = colItem.getAttribute('data-col');
+      viewPrefs.columns = { ...DEFAULT_VIEW_PREFS.columns, ...(viewPrefs.columns || {}) };
+      viewPrefs.columns[col] = viewPrefs.columns[col] === false;
+      saveViewPrefs();
+      applyViewPrefs();
+      return;
+    }
     const item = e.target.closest('.view-toggle');
     if (!item) return;
     const key = item.getAttribute('data-toggle');
     viewPrefs[key] = !viewPrefs[key];
-    localStorage.setItem('odm_view', JSON.stringify(viewPrefs));
+    saveViewPrefs();
     applyViewPrefs();
   });
 
@@ -1405,6 +1696,9 @@ function showStatusToast(msg) {
 const DEFAULT_OPTIONS = {
   downloadPath: '',
   startWithWindows: true,
+  categorizeFolders: false,
+  notifyComplete: true,
+  soundComplete: true,
   maxConcurrent: 3,
   connections: 8,
   threshold: 10485760,
@@ -1432,6 +1726,15 @@ function applyOptionsToUI() {
   if (el.optStartupToggle) {
     el.optStartupToggle.classList.toggle('on', optionsCache.startWithWindows !== false);
   }
+  if (el.optCatFoldersToggle) {
+    el.optCatFoldersToggle.classList.toggle('on', !!optionsCache.categorizeFolders);
+  }
+  if (el.optNotifyToggle) {
+    el.optNotifyToggle.classList.toggle('on', optionsCache.notifyComplete !== false);
+  }
+  if (el.optSoundToggle) {
+    el.optSoundToggle.classList.toggle('on', optionsCache.soundComplete !== false);
+  }
   if (el.optConcurrent) {
     const mc = getMaxConcurrent();
     el.optConcurrent.value = mc;
@@ -1449,6 +1752,15 @@ function saveOptions() {
   optionsCache.downloadPath = el.optPathInput.value.trim();
   if (el.optStartupToggle) {
     optionsCache.startWithWindows = el.optStartupToggle.classList.contains('on');
+  }
+  if (el.optCatFoldersToggle) {
+    optionsCache.categorizeFolders = el.optCatFoldersToggle.classList.contains('on');
+  }
+  if (el.optNotifyToggle) {
+    optionsCache.notifyComplete = el.optNotifyToggle.classList.contains('on');
+  }
+  if (el.optSoundToggle) {
+    optionsCache.soundComplete = el.optSoundToggle.classList.contains('on');
   }
   if (el.optConcurrent) {
     optionsCache.maxConcurrent = Math.max(1, Math.min(10, parseInt(el.optConcurrent.value, 10) || 3));
@@ -1485,7 +1797,8 @@ function applyOptionsToNative() {
     optionsCache.threshold,
     optionsCache.speedLimitEnabled ? optionsCache.speedLimit * 1024 : 0,
     optionsCache.downloadPath,
-    optionsCache.startWithWindows !== false
+    optionsCache.startWithWindows !== false,
+    !!optionsCache.categorizeFolders
   );
 }
 
@@ -2048,12 +2361,10 @@ function setupOptionsEventListeners() {
     }
   });
 
-  // Start with Windows toggle switch.
-  if (el.optStartupToggle) {
-    el.optStartupToggle.addEventListener('click', () => {
-      el.optStartupToggle.classList.toggle('on');
-    });
-  }
+  // Start with Windows / Category folders / Notification / Sound toggles.
+  [el.optStartupToggle, el.optCatFoldersToggle, el.optNotifyToggle, el.optSoundToggle].forEach(tog => {
+    if (tog) tog.addEventListener('click', () => tog.classList.toggle('on'));
+  });
 
   // Speed limit toggle switch. A plain div (clicks on it work reliably in
   // Ultralight, unlike styled checkbox inputs); its .on class is the single
@@ -2106,7 +2417,9 @@ function setupOptionsEventListeners() {
 
 // Custom select helpers
 function setCustomSelectValue(container, value) {
-  const opt = container.querySelector(`.custom-select-option[data-value="${value}"]`);
+  if (!container) return;
+  const opt = Array.from(container.querySelectorAll('.custom-select-option'))
+    .find(o => o.getAttribute('data-value') === String(value));
   if (opt) {
     container.querySelector('.custom-select-value').textContent = opt.textContent;
     container.querySelectorAll('.custom-select-option').forEach(o => o.classList.remove('selected'));
@@ -2114,9 +2427,1118 @@ function setCustomSelectValue(container, value) {
   }
 }
 
-function getCustomSelectValue(container) {
+function getCustomSelectValue(container, fallback = '10485760') {
+  if (!container) return fallback;
   const selected = container.querySelector('.custom-select-option.selected');
-  return selected ? selected.getAttribute('data-value') : '10485760';
+  return selected ? selected.getAttribute('data-value') : fallback;
+}
+
+function initCustomSelect(container, onChange) {
+  if (!container || container._csInit) return;
+  container._csInit = true;
+  const trigger = container.querySelector('.custom-select-trigger');
+  const options = container.querySelector('.custom-select-options');
+  if (!trigger || !options) return;
+
+  trigger.addEventListener('click', (e) => {
+    e.stopPropagation();
+    // Close any other open custom-select first.
+    document.querySelectorAll('.custom-select.open').forEach(other => {
+      if (other !== container) other.classList.remove('open');
+    });
+    const isOpen = container.classList.toggle('open');
+    if (isOpen) {
+      const rect = options.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.top;
+      container.classList.toggle('dropup', spaceBelow < rect.height);
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!container.contains(e.target)) container.classList.remove('open');
+  });
+
+  options.addEventListener('click', (e) => {
+    const opt = e.target.closest('.custom-select-option');
+    if (!opt) return;
+    const value = opt.getAttribute('data-value');
+    container.querySelector('.custom-select-value').textContent = opt.textContent;
+    options.querySelectorAll('.custom-select-option').forEach(o => o.classList.remove('selected'));
+    opt.classList.add('selected');
+    container.classList.remove('open');
+    if (typeof onChange === 'function') onChange(value);
+  });
+}
+
+function populateCustomSelect(container, items, selectedValue) {
+  if (!container) return;
+  const options = container.querySelector('.custom-select-options');
+  const valEl = container.querySelector('.custom-select-value');
+  if (!options || !valEl) return;
+  options.innerHTML = items.map(it =>
+    `<div class="custom-select-option${it.value === selectedValue ? ' selected' : ''}" data-value="${escapeHtml(it.value)}">${escapeHtml(it.label)}</div>`
+  ).join('');
+  const active = items.find(it => it.value === selectedValue) || items[0];
+  if (active) {
+    valEl.textContent = active.label;
+    if (!items.some(it => it.value === selectedValue)) {
+      const first = options.querySelector('.custom-select-option');
+      if (first) first.classList.add('selected');
+    }
+  }
+}
+
+// ---- Native clipboard helper (works in Ultralight on file://) ----
+async function readClipboardText() {
+  if (typeof ReadClipboardText === 'function') {
+    try {
+      const t = ReadClipboardText();
+      if (typeof t === 'string') return t;
+    } catch (e) { /* fall through */ }
+  }
+  if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+    try {
+      return await navigator.clipboard.readText();
+    } catch (e) { /* ignore */ }
+  }
+  return '';
+}
+
+// ---- Toolbar delete helper (shared by button and Delete key) ----
+async function triggerToolbarDelete() {
+  const targets = getDeleteTargets();
+  if (targets.length === 0) return;
+  const canDeleteFromDisk = targets.some(dl => dl.path && dl.status === 'finished');
+  if (canDeleteFromDisk) {
+    const label = targets.length === 1 ? targets[0].name
+                                       : `${targets.length} downloads`;
+    const choice = await uiDeleteChoice(label);
+    if (choice === 'cancel') return;
+    deleteSelected(choice === 'disk');
+  } else {
+    deleteSelected(false);
+  }
+}
+
+// ---- Completion Notification & Sound ----
+function notifyDownloadFinished(dl) {
+  if (!dl) return;
+  const wantToast = optionsCache.notifyComplete !== false;
+  const wantSound = optionsCache.soundComplete !== false;
+  if (!wantToast && !wantSound) return;
+  if (typeof NotifyComplete === 'function') {
+    NotifyComplete('Download Complete', dl.name || 'File downloaded', wantToast, wantSound);
+  }
+}
+
+// ---- Batch URL parsing & sequential pattern expansion ----
+const MAX_BATCH_URLS = 2000;
+
+// Expand inline ranges like https://site.com/file[01-50].zip or [01..50] or [a-f]
+function expandInlineRanges(str, cap) {
+  const m = /\[(\d+)(?:-|\.\.)(\d+)(?::(\d+))?\]/.exec(str);
+  if (m) {
+    const startRaw = m[1];
+    const endRaw = m[2];
+    const start = parseInt(startRaw, 10);
+    const end = parseInt(endRaw, 10);
+    const step = Math.max(1, parseInt(m[3] || '1', 10));
+    const pad = (startRaw.length > 1 && startRaw.startsWith('0')) ? startRaw.length : 0;
+    const prefix = str.slice(0, m.index);
+    const suffix = str.slice(m.index + m[0].length);
+    const dir = start <= end ? 1 : -1;
+    const out = [];
+    for (let n = start; dir > 0 ? n <= end : n >= end; n += dir * step) {
+      const token = pad > 0 ? String(n).padStart(pad, '0') : String(n);
+      out.push(prefix + token + suffix);
+      if (out.length >= cap) break;
+    }
+    return out;
+  }
+  const ml = /\[([a-zA-Z])(?:-|\.\.)([a-zA-Z])\]/.exec(str);
+  if (ml) {
+    const a = ml[1].charCodeAt(0);
+    const b = ml[2].charCodeAt(0);
+    const sameCase = (a >= 97 && b >= 97) || (a <= 90 && b <= 90);
+    if (sameCase) {
+      const prefix = str.slice(0, ml.index);
+      const suffix = str.slice(ml.index + ml[0].length);
+      const dir = a <= b ? 1 : -1;
+      const out = [];
+      for (let c = a; dir > 0 ? c <= b : c >= b; c += dir) {
+        out.push(prefix + String.fromCharCode(c) + suffix);
+        if (out.length >= cap) break;
+      }
+      return out;
+    }
+  }
+  return [str];
+}
+
+function extractBatchUrlsFromText(text) {
+  if (!text) return [];
+  const seen = new Set();
+  const out = [];
+  const tokenRe = /https?:\/\/[^\s"'<>]+/gi;
+  let m;
+  while ((m = tokenRe.exec(String(text))) !== null) {
+    let raw = m[0].replace(/[,;.)\]]+$/, '');
+    // Preserve closing bracket when it completes an inline range like [01-50].
+    const afterChar = String(text)[m.index + raw.length];
+    if (afterChar === ']' && raw.includes('[') && !raw.includes(']')) {
+      raw += ']';
+    }
+    const expanded = expandInlineRanges(raw, MAX_BATCH_URLS - out.length);
+    for (const u of expanded) {
+      if (!/^https?:\/\/\S+/i.test(u)) continue;
+      if (!seen.has(u)) {
+        seen.add(u);
+        out.push(u);
+        if (out.length >= MAX_BATCH_URLS) return out;
+      }
+    }
+  }
+  return out;
+}
+
+function generateSequentialUrls(pattern, fromVal, toVal, padVal, stepVal) {
+  const tpl = String(pattern || '').trim();
+  if (!/^https?:\/\//i.test(tpl) || !tpl.includes('*')) return [];
+  const from = parseInt(fromVal, 10);
+  const to = parseInt(toVal, 10);
+  const pad = Math.max(0, Math.min(12, parseInt(padVal, 10) || 0));
+  const step = Math.max(1, parseInt(stepVal, 10) || 1);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return [];
+  const dir = from <= to ? 1 : -1;
+  const out = [];
+  for (let n = from; dir > 0 ? n <= to : n >= to; n += dir * step) {
+    const token = pad > 0 ? String(n).padStart(pad, '0') : String(n);
+    out.push(tpl.replace(/\*/g, token));
+    if (out.length >= MAX_BATCH_URLS) break;
+  }
+  return out;
+}
+
+// ---- Batch Download Modal ----
+let batchModalDrag = null;
+let batchActiveTab = 'list';
+
+function getBatchQueueChoices() {
+  const items = [{ value: 'main', label: 'Main Queue (Start immediately)' }];
+  customQueues.forEach(q => {
+    items.push({
+      value: q.id,
+      label: `${q.name} (${q.maxConcurrent === 1 ? 'Sequential' : q.maxConcurrent + ' parallel'})`
+    });
+  });
+  return items;
+}
+
+function getBatchCandidateUrls() {
+  if (batchActiveTab === 'sequence') {
+    return generateSequentialUrls(
+      el.batchPatternUrl.value,
+      el.batchFrom.value,
+      el.batchTo.value,
+      el.batchPad.value,
+      el.batchStep.value
+    );
+  }
+  return extractBatchUrlsFromText(el.batchUrls.value);
+}
+
+function updateBatchPreviewAndCount() {
+  if (batchActiveTab === 'sequence' && el.batchPatternPreview) {
+    const urls = getBatchCandidateUrls();
+    if (urls.length === 0) {
+      el.batchPatternPreview.textContent = 'Enter a valid http(s):// URL containing * to preview generated links.';
+    } else if (urls.length <= 5) {
+      el.batchPatternPreview.textContent = urls.join('\n');
+    } else {
+      el.batchPatternPreview.textContent =
+        urls.slice(0, 3).join('\n') + `\n… (${urls.length - 4} more)\n` + urls[urls.length - 1];
+    }
+  }
+  const urls = getBatchCandidateUrls();
+  if (el.batchCountLabel) {
+    el.batchCountLabel.textContent = `${urls.length} link${urls.length === 1 ? '' : 's'} ready`;
+  }
+  if (el.batchStartBtn) {
+    el.batchStartBtn.disabled = urls.length === 0;
+  }
+}
+
+function openBatchModal(prefillUrls) {
+  if (!el.batchModal) return;
+  if (batchModalDrag) batchModalDrag.reset();
+  batchActiveTab = 'list';
+  el.batchModal.querySelectorAll('.batch-tab').forEach(t => {
+    t.classList.toggle('active', t.getAttribute('data-batch-tab') === 'list');
+  });
+  if (el.batchPaneList) el.batchPaneList.style.display = '';
+  if (el.batchPaneSequence) el.batchPaneSequence.style.display = 'none';
+
+  if (Array.isArray(prefillUrls) && prefillUrls.length > 0) {
+    el.batchUrls.value = prefillUrls.join('\n');
+  } else if (typeof prefillUrls === 'string') {
+    el.batchUrls.value = prefillUrls;
+  } else {
+    el.batchUrls.value = '';
+  }
+  if (el.batchFolder) el.batchFolder.value = '';
+  populateCustomSelect(el.batchQueueSelect, getBatchQueueChoices(), activeQueueId || 'main');
+  updateBatchPreviewAndCount();
+  el.batchModal.style.display = 'flex';
+  if (el.batchUrls) el.batchUrls.focus();
+}
+
+function closeBatchModal() {
+  if (el.batchModal) el.batchModal.style.display = 'none';
+}
+
+function submitBatchModal() {
+  const urls = getBatchCandidateUrls();
+  if (urls.length === 0) {
+    showStatusToast('No valid http(s) URLs found.');
+    return;
+  }
+  let folder = el.batchFolder ? el.batchFolder.value.trim() : '';
+  if (folder) folder = folder.replace(/[\\/]+$/, '') + '\\';
+  const targetQ = getCustomSelectValue(el.batchQueueSelect, 'main');
+
+  const added = [];
+  urls.forEach(u => {
+    const dl = addDownload(u, folder, null, '', '', {
+      deferStart: targetQ !== 'main',
+      queueId: targetQ !== 'main' ? targetQ : ''
+    });
+    if (dl) added.push(dl);
+  });
+
+  if (targetQ !== 'main') {
+    const q = customQueues.find(x => x.id === targetQ);
+    if (q) {
+      addDownloadsToCustomQueue(q, added, /*autoStart=*/true);
+    }
+  }
+
+  closeBatchModal();
+  saveData();
+  saveQueues();
+  renderTable();
+  updateToolbarState();
+  showStatusToast(`Added ${added.length} download${added.length === 1 ? '' : 's'}.`);
+}
+
+function setupBatchListeners() {
+  if (!el.batchModal) return;
+  batchModalDrag = makeModalDraggable(
+    el.batchModal.querySelector('.modal-container'),
+    el.batchModal.querySelector('.modal-header'));
+
+  el.batchModalClose.addEventListener('click', closeBatchModal);
+  el.batchCancelBtn.addEventListener('click', closeBatchModal);
+  el.batchModal.addEventListener('click', (e) => {
+    if (batchModalDrag && batchModalDrag.consumeDrag()) return;
+    if (e.target === el.batchModal) closeBatchModal();
+  });
+
+  initCustomSelect(el.batchQueueSelect);
+
+  el.batchModal.querySelectorAll('.batch-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      batchActiveTab = tab.getAttribute('data-batch-tab') || 'list';
+      el.batchModal.querySelectorAll('.batch-tab').forEach(t => {
+        t.classList.toggle('active', t === tab);
+      });
+      el.batchPaneList.style.display = batchActiveTab === 'list' ? '' : 'none';
+      el.batchPaneSequence.style.display = batchActiveTab === 'sequence' ? '' : 'none';
+      updateBatchPreviewAndCount();
+    });
+  });
+
+  el.batchUrls.addEventListener('input', updateBatchPreviewAndCount);
+  [el.batchPatternUrl, el.batchFrom, el.batchTo, el.batchPad, el.batchStep].forEach(inp => {
+    if (inp) inp.addEventListener('input', updateBatchPreviewAndCount);
+  });
+
+  el.batchPasteBtn.addEventListener('click', async () => {
+    const text = await readClipboardText();
+    if (!text) {
+      showStatusToast('Clipboard is empty.');
+      return;
+    }
+    el.batchUrls.value = el.batchUrls.value.trim()
+      ? el.batchUrls.value.trimEnd() + '\n' + text.trim()
+      : text.trim();
+    updateBatchPreviewAndCount();
+  });
+
+  el.batchImportBtn.addEventListener('click', () => {
+    if (typeof PickTextFile !== 'function') {
+      showStatusToast('Text file import is only available in the desktop app.');
+      return;
+    }
+    const text = PickTextFile();
+    if (!text) return;
+    el.batchUrls.value = el.batchUrls.value.trim()
+      ? el.batchUrls.value.trimEnd() + '\n' + text.trim()
+      : text.trim();
+    updateBatchPreviewAndCount();
+  });
+
+  el.batchClearBtn.addEventListener('click', () => {
+    el.batchUrls.value = '';
+    updateBatchPreviewAndCount();
+  });
+
+  el.batchBrowseBtn.addEventListener('click', () => {
+    if (typeof PickFolder === 'function') {
+      const chosen = PickFolder();
+      if (chosen) el.batchFolder.value = chosen;
+    }
+  });
+
+  el.batchStartBtn.addEventListener('click', submitBatchModal);
+}
+
+// ---- Move / Rename Modal (real file move & rename on disk) ----
+let renameModalDrag = null;
+let renameTargetDl = null;
+
+function splitDirAndName(filePath, fallbackName) {
+  if (!filePath) return { dir: '', name: fallbackName || '' };
+  const idx = Math.max(filePath.lastIndexOf('\\'), filePath.lastIndexOf('/'));
+  if (idx === -1) return { dir: '', name: filePath };
+  const dir = filePath.slice(0, idx);
+  const name = filePath.slice(idx + 1) || fallbackName || '';
+  return { dir, name };
+}
+
+function openRenameModal(dl) {
+  if (!dl || !el.renameModal) return;
+  if (dl.status === 'downloading') {
+    showStatusToast('Pause the download before moving or renaming.');
+    return;
+  }
+  renameTargetDl = dl;
+  if (renameModalDrag) renameModalDrag.reset();
+  const { dir, name } = splitDirAndName(dl.path, dl.name);
+  el.renameNameInput.value = dl.name || name;
+  el.renameDirInput.value = dir;
+  el.renameError.style.display = 'none';
+  el.renameError.textContent = '';
+  el.renameModal.style.display = 'flex';
+  setTimeout(() => {
+    el.renameNameInput.focus();
+    const dot = el.renameNameInput.value.lastIndexOf('.');
+    if (dot > 0) el.renameNameInput.setSelectionRange(0, dot);
+    else el.renameNameInput.select();
+  }, 0);
+}
+
+function closeRenameModal() {
+  renameTargetDl = null;
+  if (el.renameModal) el.renameModal.style.display = 'none';
+}
+
+function submitRenameModal() {
+  const dl = renameTargetDl;
+  if (!dl) return;
+  const newName = el.renameNameInput.value.trim();
+  const newDir = el.renameDirInput.value.trim();
+
+  if (!newName) {
+    el.renameError.textContent = 'Please enter a file name.';
+    el.renameError.style.display = '';
+    return;
+  }
+  if (/[<>:"/\\|?*]/.test(newName) || newName === '.' || newName === '..') {
+    el.renameError.textContent = 'File name contains invalid characters (< > : " / \\ | ? *).';
+    el.renameError.style.display = '';
+    return;
+  }
+
+  // Finished file on disk: physically rename/move through the native bridge.
+  if (dl.status === 'finished' && dl.path && typeof MoveRenameFile === 'function') {
+    let res = null;
+    try {
+      res = JSON.parse(MoveRenameFile(dl.path, newName, newDir));
+    } catch (e) {
+      res = { ok: false, error: 'Failed to move or rename file.' };
+    }
+    if (!res || !res.ok) {
+      el.renameError.textContent = (res && res.error) || 'Could not move or rename file.';
+      el.renameError.style.display = '';
+      return;
+    }
+    dl.name = res.name || newName;
+    dl.path = res.path || dl.path;
+    dl.lastModified = new Date().toLocaleString();
+    dl.lastModifiedTs = Date.now();
+    saveData();
+    renderTable();
+    closeRenameModal();
+    showStatusToast(`Moved / renamed to "${dl.name}".`);
+    return;
+  }
+
+  // Unfinished or preview row: update planned name & folder path.
+  dl.name = newName;
+  if (newDir) {
+    dl.path = newDir.replace(/[\\/]+$/, '') + '\\' + newName;
+  } else if (dl.path) {
+    const { dir } = splitDirAndName(dl.path, newName);
+    dl.path = dir ? (dir.replace(/[\\/]+$/, '') + '\\' + newName) : newName;
+  }
+  saveData();
+  renderTable();
+  closeRenameModal();
+  showStatusToast(`Updated target to "${dl.name}".`);
+}
+
+function setupRenameListeners() {
+  if (!el.renameModal) return;
+  renameModalDrag = makeModalDraggable(
+    el.renameModal.querySelector('.modal-container'),
+    el.renameModal.querySelector('.modal-header'));
+
+  el.renameModalClose.addEventListener('click', closeRenameModal);
+  el.renameCancelBtn.addEventListener('click', closeRenameModal);
+  el.renameModal.addEventListener('click', (e) => {
+    if (renameModalDrag && renameModalDrag.consumeDrag()) return;
+    if (e.target === el.renameModal) closeRenameModal();
+  });
+  el.renameBrowseBtn.addEventListener('click', () => {
+    if (typeof PickFolder === 'function') {
+      const chosen = PickFolder();
+      if (chosen) el.renameDirInput.value = chosen;
+    }
+  });
+  el.renameSaveBtn.addEventListener('click', submitRenameModal);
+  [el.renameNameInput, el.renameDirInput].forEach(inp => {
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitRenameModal();
+      }
+    });
+  });
+}
+
+// ---- Queue Management: priority ordering & separate named queues ----
+const DEFAULT_CUSTOM_QUEUES = [
+  { id: 'q_sequential', name: 'Sequential Queue', maxConcurrent: 1, running: false, items: [] }
+];
+
+function loadQueues() {
+  try {
+    const raw = localStorage.getItem('odm_queues');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) customQueues = parsed;
+    } else {
+      customQueues = DEFAULT_CUSTOM_QUEUES.map(q => ({ ...q, items: [] }));
+    }
+  } catch (e) {
+    customQueues = DEFAULT_CUSTOM_QUEUES.map(q => ({ ...q, items: [] }));
+  }
+  const existingIds = new Set(downloads.map(d => d.id));
+  customQueues.forEach(q => {
+    q.running = false; // engine restarts fresh on app launch
+    q.maxConcurrent = Math.max(1, Math.min(5, parseInt(q.maxConcurrent, 10) || 1));
+    q.items = Array.isArray(q.items) ? q.items.filter(id => existingIds.has(id)) : [];
+  });
+  saveQueues();
+}
+
+function saveQueues() {
+  try {
+    localStorage.setItem('odm_queues', JSON.stringify(customQueues));
+  } catch (e) { /* ignore */ }
+}
+
+function getQueuePosition(dlId) {
+  const mainIdx = pendingStarts.findIndex(q => q.id === dlId);
+  if (mainIdx !== -1) return mainIdx + 1;
+  const dl = downloads.find(d => d.id === dlId);
+  if (!dl || !dl.queueId || dl.status === 'finished' || dl.status === 'downloading') return 0;
+  const cq = customQueues.find(q => q.id === dl.queueId);
+  if (!cq) return 0;
+  let pos = 0;
+  for (let i = 0; i < cq.items.length; i++) {
+    const row = downloads.find(d => d.id === cq.items[i]);
+    if (row && row.status !== 'finished' && row.status !== 'downloading') {
+      pos++;
+      if (row.id === dlId) return pos;
+    }
+  }
+  return 0;
+}
+
+function moveInQueue(dlId, delta) {
+  // 1. Main queue (pendingStarts)
+  const mainIdx = pendingStarts.findIndex(q => q.id === dlId);
+  if (mainIdx !== -1) {
+    const nextIdx = mainIdx + delta;
+    if (nextIdx < 0 || nextIdx >= pendingStarts.length) return false;
+    const tmp = pendingStarts[mainIdx];
+    pendingStarts[mainIdx] = pendingStarts[nextIdx];
+    pendingStarts[nextIdx] = tmp;
+    return true;
+  }
+
+  // 2. Named custom queue
+  const dl = downloads.find(d => d.id === dlId);
+  if (!dl || !dl.queueId) return false;
+  const cq = customQueues.find(q => q.id === dl.queueId);
+  if (!cq) return false;
+  const curIdx = cq.items.indexOf(dlId);
+  if (curIdx === -1) return false;
+  // Walk to the nearest waiting neighbor in `delta` direction so moving over
+  // already-finished or active rows still swaps visibly on a single click.
+  let targetIdx = curIdx + delta;
+  while (targetIdx >= 0 && targetIdx < cq.items.length) {
+    const neighbor = downloads.find(d => d.id === cq.items[targetIdx]);
+    if (neighbor && neighbor.status !== 'finished' && neighbor.status !== 'downloading') break;
+    targetIdx += delta;
+  }
+  if (targetIdx < 0 || targetIdx >= cq.items.length) return false;
+  const tmp = cq.items[curIdx];
+  cq.items[curIdx] = cq.items[targetIdx];
+  cq.items[targetIdx] = tmp;
+  saveQueues();
+  return true;
+}
+
+function launchCustomQueueItem(dl) {
+  dequeue(dl.id);
+  cancelRetry(dl);
+  dl._retryCount = 0;
+  dl.status = 'downloading';
+  dl.timeLeft = 'Connecting...';
+  if (typeof StartDownload === 'function') {
+    StartDownload(dl.url, dl.path, dl.id, dl.ctx ? JSON.stringify(dl.ctx) : '');
+  } else {
+    simulateMockDownload(dl.id);
+  }
+}
+
+function advanceCustomQueues() {
+  let startedAny = false;
+  customQueues.forEach(q => {
+    if (!q.running) return;
+    let activeInQ = 0;
+    const waiting = [];
+    for (let i = 0; i < q.items.length; i++) {
+      const dl = downloads.find(d => d.id === q.items[i]);
+      if (!dl) continue;
+      if (dl.status === 'downloading') activeInQ++;
+      else if (dl.status === 'queued') waiting.push(dl);
+    }
+    while (activeInQ < q.maxConcurrent && waiting.length > 0) {
+      const next = waiting.shift();
+      launchCustomQueueItem(next);
+      activeInQ++;
+      startedAny = true;
+    }
+    if (activeInQ === 0 && waiting.length === 0) {
+      q.running = false;
+      showStatusToast(`Queue "${q.name}" finished.`);
+    }
+  });
+  if (startedAny) saveQueues();
+  return startedAny;
+}
+
+function addDownloadsToCustomQueue(q, targetDls, autoStart) {
+  if (!q || !targetDls || targetDls.length === 0) return;
+  targetDls.forEach(dl => {
+    if (!dl || dl.status === 'finished') return;
+    // Detach from any previous queue first.
+    customQueues.forEach(other => {
+      if (other.id !== q.id) {
+        const idx = other.items.indexOf(dl.id);
+        if (idx !== -1) other.items.splice(idx, 1);
+      }
+    });
+    dequeue(dl.id);
+    dl.queueId = q.id;
+    if (!q.items.includes(dl.id)) q.items.push(dl.id);
+    if (dl.status !== 'downloading') {
+      dl.status = 'queued';
+      dl.timeLeft = q.running || autoStart ? 'Queued' : 'In queue (paused)';
+      dl.speed = '';
+      dl._speedBps = 0;
+    }
+  });
+  if (autoStart) q.running = true;
+  advanceCustomQueues();
+  saveQueues();
+}
+
+function startQueueById(qid) {
+  if (qid === 'main') {
+    let changed = startNextQueued();
+    downloads.forEach(dl => {
+      if (!dl.queueId && (dl.status === 'stopped' || dl.status === 'failed')) {
+        if (resumeDownload(dl)) changed = true;
+      }
+    });
+    if (changed) {
+      saveData();
+      renderTable();
+      updateToolbarState();
+    }
+    return;
+  }
+  const q = customQueues.find(x => x.id === qid);
+  if (!q) return;
+  q.running = true;
+  q.items.forEach(id => {
+    const dl = downloads.find(d => d.id === id);
+    if (dl && (dl.status === 'stopped' || dl.status === 'failed')) {
+      dl.status = 'queued';
+      dl.timeLeft = 'Queued';
+    }
+  });
+  advanceCustomQueues();
+  saveData();
+  saveQueues();
+  renderTable();
+  updateToolbarState();
+  showStatusToast(`Started queue "${q.name}".`);
+}
+
+function stopQueueById(qid) {
+  if (qid === 'main') {
+    downloads.forEach(dl => {
+      if (!dl.queueId && (dl.status === 'downloading' || dl.status === 'queued')) {
+        pauseDownload(dl);
+      }
+    });
+    saveData();
+    renderTable();
+    updateToolbarState();
+    return;
+  }
+  const q = customQueues.find(x => x.id === qid);
+  if (!q) return;
+  q.running = false;
+  q.items.forEach(id => {
+    const dl = downloads.find(d => d.id === id);
+    if (!dl) return;
+    if (dl.status === 'downloading') {
+      pauseDownload(dl);
+    } else if (dl.status === 'queued') {
+      dl.timeLeft = 'In queue (paused)';
+    }
+  });
+  saveData();
+  saveQueues();
+  renderTable();
+  updateToolbarState();
+  showStatusToast(`Stopped queue "${q.name}".`);
+}
+
+function onDownloadFinishedForQueues() {
+  if (advanceCustomQueues()) {
+    saveData();
+    renderTable();
+    updateToolbarState();
+  }
+}
+
+function onDownloadPausedForQueues(dlId) {
+  const dl = downloads.find(d => d.id === dlId);
+  if (dl && dl.queueId) {
+    advanceCustomQueues();
+  }
+}
+
+function removeIdsFromCustomQueues(idsSet) {
+  let changed = false;
+  customQueues.forEach(q => {
+    const before = q.items.length;
+    q.items = q.items.filter(id => !idsSet.has(id));
+    if (q.items.length !== before) changed = true;
+  });
+  if (changed) {
+    saveQueues();
+    advanceCustomQueues();
+  }
+}
+
+function renderQueueSidebar() {
+  if (!el.queueList) return;
+  const mainCount = downloads.filter(
+    d => !d.queueId && (d.status === 'downloading' || d.status === 'queued')).length;
+  const rows = [
+    `<li class="category-item${activeQueueId === 'main' ? ' active' : ''}" data-queue-id="main">` +
+      `<svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>` +
+      `<span>Main Queue</span>` +
+      (mainCount > 0 ? `<span class="queue-count-badge">${mainCount}</span>` : '') +
+    `</li>`
+  ];
+  customQueues.forEach(q => {
+    const activeCnt = q.items.filter(id => {
+      const d = downloads.find(x => x.id === id);
+      return d && d.status !== 'finished';
+    }).length;
+    rows.push(
+      `<li class="category-item${activeQueueId === q.id ? ' active' : ''}" data-queue-id="${escapeHtml(q.id)}">` +
+        (q.running
+          ? `<span class="queue-running-dot" title="Running"></span>`
+          : `<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>`) +
+        `<span>${escapeHtml(q.name)}</span>` +
+        (activeCnt > 0 ? `<span class="queue-count-badge">${activeCnt}</span>` : '') +
+      `</li>`
+    );
+  });
+  el.queueList.innerHTML = rows.join('');
+}
+
+function renderQueueBar() {
+  if (!el.queueBar) return;
+  if (!activeQueueId) {
+    el.queueBar.style.display = 'none';
+    return;
+  }
+  el.queueBar.style.display = 'flex';
+  if (activeQueueId === 'main') {
+    const activeCnt = downloads.filter(d => !d.queueId && d.status === 'downloading').length;
+    const waitCnt = pendingStarts.length;
+    el.queueBarTitle.textContent = 'Main Queue';
+    el.queueBarMeta.textContent = `${activeCnt} active · ${waitCnt} waiting`;
+    el.queueConcWrap.style.display = 'none';
+    el.queueDeleteBtn.style.display = 'none';
+  } else {
+    const q = customQueues.find(x => x.id === activeQueueId);
+    if (!q) {
+      activeQueueId = null;
+      el.queueBar.style.display = 'none';
+      return;
+    }
+    const items = q.items.map(id => downloads.find(d => d.id === id)).filter(Boolean);
+    const activeCnt = items.filter(d => d.status === 'downloading').length;
+    const waitCnt = items.filter(d => d.status === 'queued').length;
+    el.queueBarTitle.textContent = q.name;
+    el.queueBarMeta.textContent = `${activeCnt} active · ${waitCnt} waiting · ${items.length} total`;
+    el.queueConcWrap.style.display = 'flex';
+    setCustomSelectValue(el.queueConcSelect, String(q.maxConcurrent));
+    el.queueDeleteBtn.style.display = '';
+  }
+}
+
+// Queue Picker / Create Queue Modal
+let queueModalMode = 'pick'; // 'pick' | 'create'
+let queuePickTargets = [];
+
+function openQueuePickerModal(targets) {
+  if (!el.queueModal || !targets || targets.length === 0) return;
+  queueModalMode = 'pick';
+  queuePickTargets = targets;
+  el.queueModalTitle.textContent = targets.length === 1
+    ? `Add "${targets[0].name}" to Queue`
+    : `Add ${targets.length} Downloads to Queue`;
+  el.queuePickSection.style.display = '';
+  el.queueCreateSection.style.display = 'none';
+  el.queueModalConfirm.textContent = 'Add to Queue';
+  const choices = [
+    { value: 'main', label: 'Main Queue' },
+    ...customQueues.map(q => ({
+      value: q.id,
+      label: `${q.name} (${q.maxConcurrent === 1 ? 'Sequential' : q.maxConcurrent + ' parallel'})`
+    }))
+  ];
+  populateCustomSelect(el.queuePickSelect, choices, customQueues[0] ? customQueues[0].id : 'main');
+  el.queueModal.style.display = 'flex';
+}
+
+function openCreateQueueModal() {
+  if (!el.queueModal) return;
+  queueModalMode = 'create';
+  queuePickTargets = [];
+  el.queueModalTitle.textContent = 'Create New Queue';
+  el.queuePickSection.style.display = 'none';
+  el.queueCreateSection.style.display = '';
+  el.queueNewName.value = '';
+  setCustomSelectValue(el.queueNewConc, '1');
+  el.queueModalConfirm.textContent = 'Create Queue';
+  el.queueModal.style.display = 'flex';
+  setTimeout(() => el.queueNewName.focus(), 0);
+}
+
+function closeQueueModal() {
+  if (el.queueModal) el.queueModal.style.display = 'none';
+}
+
+function setupQueueListeners() {
+  if (el.queueList) {
+    el.queueList.addEventListener('click', (e) => {
+      const li = e.target.closest('li[data-queue-id]');
+      if (!li) return;
+      const qid = li.getAttribute('data-queue-id');
+      el.categoryItems.forEach(x => x.classList.remove('active'));
+      activeQueueId = qid;
+      // Clear column sort so the queue displays in its exact priority order.
+      viewPrefs.sortKey = '';
+      saveViewPrefs();
+      selectedId = null;
+      renderTable();
+      updateToolbarState();
+    });
+  }
+
+  if (el.btnNewQueue) {
+    el.btnNewQueue.addEventListener('click', openCreateQueueModal);
+  }
+
+  initCustomSelect(el.queueConcSelect, (val) => {
+    const q = customQueues.find(x => x.id === activeQueueId);
+    if (!q) return;
+    q.maxConcurrent = Math.max(1, Math.min(5, parseInt(val, 10) || 1));
+    saveQueues();
+    advanceCustomQueues();
+    renderTable();
+  });
+
+  if (el.queueStartBtn) {
+    el.queueStartBtn.addEventListener('click', () => {
+      if (activeQueueId) startQueueById(activeQueueId);
+    });
+  }
+  if (el.queueStopBtn) {
+    el.queueStopBtn.addEventListener('click', () => {
+      if (activeQueueId) stopQueueById(activeQueueId);
+    });
+  }
+  if (el.queueDeleteBtn) {
+    el.queueDeleteBtn.addEventListener('click', async () => {
+      const q = customQueues.find(x => x.id === activeQueueId);
+      if (!q) return;
+      const ok = await uiConfirmDanger(
+        'Delete Queue',
+        `Delete queue "${q.name}"? Its downloads will stay in All Downloads.`,
+        'Delete Queue'
+      );
+      if (!ok) return;
+      q.items.forEach(id => {
+        const d = downloads.find(x => x.id === id);
+        if (d && d.queueId === q.id) delete d.queueId;
+      });
+      customQueues = customQueues.filter(x => x.id !== q.id);
+      activeQueueId = null;
+      activeCategory = 'all';
+      el.categoryItems.forEach(x => x.classList.toggle('active', x.getAttribute('data-category') === 'all'));
+      saveData();
+      saveQueues();
+      renderTable();
+      updateToolbarState();
+      showStatusToast(`Queue "${q.name}" deleted.`);
+    });
+  }
+
+  if (el.queueModal) {
+    initCustomSelect(el.queuePickSelect);
+    initCustomSelect(el.queueNewConc);
+    el.queueModalClose.addEventListener('click', closeQueueModal);
+    el.queueModalCancel.addEventListener('click', closeQueueModal);
+    el.queueModal.addEventListener('click', (e) => {
+      if (e.target === el.queueModal) closeQueueModal();
+    });
+    el.queueNewName.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        el.queueModalConfirm.click();
+      }
+    });
+    el.queueModalConfirm.addEventListener('click', () => {
+      if (queueModalMode === 'create') {
+        const name = el.queueNewName.value.trim();
+        if (!name) {
+          showStatusToast('Please enter a queue name.');
+          return;
+        }
+        const maxC = Math.max(1, Math.min(5, parseInt(getCustomSelectValue(el.queueNewConc, '1'), 10) || 1));
+        const q = {
+          id: 'q_' + Date.now(),
+          name,
+          maxConcurrent: maxC,
+          running: false,
+          items: []
+        };
+        customQueues.push(q);
+        saveQueues();
+        closeQueueModal();
+        renderQueueSidebar();
+        showStatusToast(`Created queue "${name}".`);
+        return;
+      }
+
+      // Pick mode: add target rows to the selected queue.
+      const qid = getCustomSelectValue(el.queuePickSelect, 'main');
+      if (qid === 'main') {
+        queuePickTargets.forEach(dl => {
+          if (dl.status === 'finished') return;
+          customQueues.forEach(other => {
+            const idx = other.items.indexOf(dl.id);
+            if (idx !== -1) other.items.splice(idx, 1);
+          });
+          delete dl.queueId;
+          if (dl.status !== 'downloading') requestStart(dl);
+        });
+        saveData();
+        saveQueues();
+        renderTable();
+        updateToolbarState();
+        closeQueueModal();
+        showStatusToast('Added to Main Queue.');
+      } else {
+        const q = customQueues.find(x => x.id === qid);
+        if (q) {
+          addDownloadsToCustomQueue(q, queuePickTargets, /*autoStart=*/false);
+          saveData();
+          renderTable();
+          updateToolbarState();
+          closeQueueModal();
+          showStatusToast(`Added to "${q.name}".`);
+        }
+      }
+    });
+  }
+}
+
+// ---- Keyboard Shortcuts (Delete, Ctrl+V, Ctrl+A, Space, Escape) ----
+function isAnyModalOpen() {
+  const modals = [
+    el.modal, el.optModal, el.propModal, el.ddModal,
+    el.batchModal, el.renameModal, el.queueModal,
+    document.getElementById('app-dialog')
+  ];
+  return modals.some(m => m && m.style.display === 'flex');
+}
+
+function isEditableElement(target) {
+  if (!target) return false;
+  const tag = (target.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!target.isContentEditable;
+}
+
+function setupKeyboardShortcuts() {
+  document.addEventListener('keydown', async (e) => {
+    // Escape closes context menu or topmost open modal.
+    if (e.key === 'Escape') {
+      if (el.contextMenu && el.contextMenu.style.display === 'flex') {
+        el.contextMenu.style.display = 'none';
+        return;
+      }
+      if (el.batchModal && el.batchModal.style.display === 'flex') { closeBatchModal(); return; }
+      if (el.renameModal && el.renameModal.style.display === 'flex') { closeRenameModal(); return; }
+      if (el.queueModal && el.queueModal.style.display === 'flex') { closeQueueModal(); return; }
+      if (el.modal && el.modal.style.display === 'flex') { closeModal(); return; }
+      if (el.optModal && el.optModal.style.display === 'flex') { closeOptionsModal(); return; }
+      if (el.propModal && el.propModal.style.display === 'flex') { closePropertiesModal(); return; }
+      if (el.ddModal && el.ddModal.style.display === 'flex') { closeDownloadDetail(); return; }
+      return;
+    }
+
+    if (isAnyModalOpen() || isEditableElement(e.target)) return;
+
+    const mod = e.ctrlKey || e.metaKey;
+    const keyLow = (e.key || '').toLowerCase();
+
+    // Ctrl+A: select all visible rows in the table
+    if (mod && keyLow === 'a') {
+      e.preventDefault();
+      const visible = getFilteredDownloads();
+      visible.forEach(dl => { dl.checked = true; });
+      el.tableBody.querySelectorAll('.row-checkbox').forEach(cb => { cb.checked = true; });
+      syncSelectAllCheckbox();
+      updateToolbarState();
+      return;
+    }
+
+    // Ctrl+V: directly add URL (or open Batch modal if 2+ URLs in clipboard)
+    if (mod && keyLow === 'v') {
+      e.preventDefault();
+      const text = await readClipboardText();
+      const urls = extractBatchUrlsFromText(text);
+      if (urls.length === 0) {
+        showStatusToast('Clipboard does not contain a download URL.');
+      } else if (urls.length === 1) {
+        addDownload(urls[0], '');
+        showStatusToast('Download added from clipboard.');
+      } else {
+        openBatchModal(urls);
+        showStatusToast(`${urls.length} URLs loaded from clipboard.`);
+      }
+      return;
+    }
+
+    // Delete: remove selected / checked downloads
+    if (e.key === 'Delete') {
+      const targets = getDeleteTargets();
+      if (targets.length === 0) return;
+      e.preventDefault();
+      triggerToolbarDelete();
+      return;
+    }
+
+    // Space: pause or resume selected / checked downloads
+    if (e.key === ' ' || e.code === 'Space') {
+      const targets = getDeleteTargets();
+      if (targets.length === 0) return;
+      e.preventDefault();
+      const canStop = targets.some(dl =>
+        dl.status === 'downloading' || dl.status === 'queued' || !!dl._retryTimer);
+      if (canStop) stopSelected();
+      else resumeSelected();
+    }
+  });
+}
+
+// ---- HTML5 drag-in fallback (for browser preview; native Win32 uses ODMLinkDropTarget) ----
+function setupHtmlDropFallback() {
+  let dragDepth = 0;
+  document.addEventListener('dragenter', (e) => {
+    if (rowDrag && rowDrag.started) return;
+    if (e.dataTransfer && (e.dataTransfer.types.includes('text/uri-list') || e.dataTransfer.types.includes('text/plain'))) {
+      dragDepth++;
+      e.preventDefault();
+      if (el.linkDropOverlay) el.linkDropOverlay.style.display = 'flex';
+    }
+  });
+  document.addEventListener('dragover', (e) => {
+    if (dragDepth > 0) e.preventDefault();
+  });
+  document.addEventListener('dragleave', () => {
+    if (dragDepth > 0 && --dragDepth === 0) {
+      if (el.linkDropOverlay) el.linkDropOverlay.style.display = 'none';
+    }
+  });
+  document.addEventListener('drop', (e) => {
+    dragDepth = 0;
+    if (el.linkDropOverlay) el.linkDropOverlay.style.display = 'none';
+    if (!e.dataTransfer) return;
+    const raw = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain') || '';
+    const urls = extractBatchUrlsFromText(raw);
+    if (urls.length > 0) {
+      e.preventDefault();
+      handleDroppedUrls(urls);
+    }
+  });
+}
+
+function handleDroppedUrls(urls) {
+  if (!Array.isArray(urls) || urls.length === 0) return;
+  if (urls.length === 1) {
+    addDownload(urls[0], '');
+    showStatusToast('Download started from dropped link.');
+  } else {
+    openBatchModal(urls);
+    showStatusToast(`${urls.length} links loaded from drop.`);
+  }
 }
 
 // Open the downloaded file with the OS default application.
@@ -2191,15 +3613,9 @@ async function handleContextMenuAction(action) {
     case 'open-folder':
       openContainingFolder(selected);
       break;
-    case 'rename': {
-      const newName = await uiPrompt('Move / Rename', 'Enter new filename:', selected.name);
-      if (newName && newName.trim()) {
-        selected.name = newName.trim();
-        saveData();
-        renderTable();
-      }
+    case 'rename':
+      openRenameModal(selected);
       break;
-    }
     case 'redownload':
       cancelRetry(selected);
       selected._retryCount = 0;
@@ -2239,8 +3655,23 @@ async function handleContextMenuAction(action) {
       }
       break;
     }
-    case 'add-queue':
-      showStatusToast(`Added ${selected.name} to Download Queue.`);
+    case 'add-queue': {
+      const checked = downloads.filter(d => d.checked);
+      const targets = (selected.checked && checked.length > 0) ? checked : [selected];
+      openQueuePickerModal(targets);
+      break;
+    }
+    case 'queue-up':
+      if (moveInQueue(selected.id, -1)) {
+        saveData();
+        renderTable();
+      }
+      break;
+    case 'queue-down':
+      if (moveInQueue(selected.id, 1)) {
+        saveData();
+        renderTable();
+      }
       break;
     case 'delete':
       // The context menu always acts on the right-clicked row only — never
@@ -2288,7 +3719,7 @@ function newDownloadId() {
 //
 // `preferredName` wins when given; otherwise the URL basename is used.
 // `ctx` is the one-shot request context from the extension, or null.
-function addDownload(url, savePath, ctx, preferredName, expectedHash) {
+function addDownload(url, savePath, ctx, preferredName, expectedHash, opts) {
   let name = preferredName ||
              url.substring(url.lastIndexOf('/') + 1).split('?')[0] ||
              'download.bin';
@@ -2305,36 +3736,50 @@ function addDownload(url, savePath, ctx, preferredName, expectedHash) {
     savePath = optionsCache.downloadPath.replace(/[\\/]+$/, '') + '\\';
   }
 
+  // Forward a probed/preferred filename in ctx so the native side applies it
+  // for both final naming and category-folder routing.
+  let effectiveCtx = ctx;
+  if (preferredName && (!effectiveCtx || !effectiveCtx.filename)) {
+    effectiveCtx = effectiveCtx ? { ...effectiveCtx, filename: preferredName }
+                                : { filename: preferredName };
+  }
+
+  const nowTs = Date.now();
   const newDl = {
     id: newDownloadId(),
     name: name,
     url: url,
     path: savePath || '',
     size: 'Calculating...',
-    status: 'downloading',
+    status: opts && opts.deferStart ? 'queued' : 'downloading',
     pct: 0,
     downloaded: '0 B',
     total: '0 B',
     speed: '',
-    timeLeft: 'Connecting...',
-    lastModified: new Date().toLocaleString()
+    timeLeft: opts && opts.deferStart ? 'Queued' : 'Connecting...',
+    lastModified: new Date(nowTs).toLocaleString(),
+    lastModifiedTs: nowTs
   };
-  if (ctx) newDl.ctx = ctx;
+  if (effectiveCtx) newDl.ctx = effectiveCtx;
   if (expectedHash && expectedHash.trim()) {
     newDl.expectedHash = expectedHash.trim();
+  }
+  if (opts && opts.queueId) {
+    newDl.queueId = opts.queueId;
   }
 
   downloads.unshift(newDl);
   selectedId = newDl.id;
 
-  // Start (or queue behind any active job). Events route back by id. This runs
-  // before the redraw so a row that lands in the queue is drawn as "Queued"
-  // straight away instead of claiming to be downloading.
-  requestStart(newDl);
-
-  saveData();
-  renderTable();
-  updateToolbarState();
+  if (!opts || !opts.deferStart) {
+    // Start (or queue behind any active job). Events route back by id. This runs
+    // before the redraw so a row that lands in the queue is drawn as "Queued"
+    // straight away instead of claiming to be downloading.
+    requestStart(newDl);
+    saveData();
+    renderTable();
+    updateToolbarState();
+  }
   return newDl;
 }
 
@@ -2383,6 +3828,9 @@ function pauseDownload(dl) {
   }
   if (wasRunning) {
     startNextQueued();
+    if (typeof onDownloadPausedForQueues === 'function') {
+      onDownloadPausedForQueues(dl.id);
+    }
   }
   updateTotalSpeed();
   return true;
@@ -2452,6 +3900,10 @@ function stopAllDownloads() {
   // "Stop all" means the queue too, or the next row would start the moment the
   // running one reports back that it stopped.
   pendingStarts = [];
+  if (typeof customQueues !== 'undefined' && Array.isArray(customQueues)) {
+    customQueues.forEach(q => { q.running = false; });
+    if (typeof saveQueues === 'function') saveQueues();
+  }
   updateTotalSpeed();
   saveData();
   renderTable();
@@ -2552,6 +4004,9 @@ function deleteRows(targets, fromDisk) {
 
   const ids = new Set(targets.map(dl => dl.id));
   downloads = downloads.filter(dl => !ids.has(dl.id));
+  if (typeof removeIdsFromCustomQueues === 'function') {
+    removeIdsFromCustomQueues(ids);
+  }
   selectedId = null;
 
   if (live.length > 0) {
@@ -2724,6 +4179,11 @@ window.UI = {
           dl.name = parts[parts.length - 1];
         }
         dl.lastModified = new Date().toLocaleString();
+        dl.lastModifiedTs = Date.now();
+
+        if (typeof notifyDownloadFinished === 'function') {
+          notifyDownloadFinished(dl);
+        }
 
         if (dl.expectedHash && dl.path && typeof VerifyChecksum === 'function') {
           dl.hashStatus = 'verifying';
@@ -2774,6 +4234,9 @@ window.UI = {
       saveData();
       renderTable();
       updateToolbarState();
+    }
+    if (typeof onDownloadFinishedForQueues === 'function') {
+      onDownloadFinishedForQueues(id);
     }
   },
 
@@ -2902,6 +4365,22 @@ window.UI = {
       showStatusToast(count > 1
         ? `Exported ${count} files.`
         : 'File dragged to target window.');
+    }
+  },
+
+  // 4g. Native Windows link drag-in hover & drop (ODMLinkDropTarget).
+  onLinkDragHover(hovering) {
+    if (el && el.linkDropOverlay) {
+      el.linkDropOverlay.style.display = hovering ? 'flex' : 'none';
+    }
+  },
+
+  onDroppedUrls(jsonStr) {
+    if (el && el.linkDropOverlay) el.linkDropOverlay.style.display = 'none';
+    let urls = [];
+    try { urls = JSON.parse(jsonStr); } catch (e) { urls = []; }
+    if (typeof handleDroppedUrls === 'function') {
+      handleDroppedUrls(urls);
     }
   },
 

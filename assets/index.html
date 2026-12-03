@@ -46,6 +46,24 @@
                 <svg class="vm-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
                 <span>Disk Space Widget</span>
               </div>
+              <div class="menu-separator"></div>
+              <div class="view-menu-heading">Columns</div>
+              <div class="menu-item view-col-toggle on" data-col="size">
+                <svg class="vm-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                <span>Size</span>
+              </div>
+              <div class="menu-item view-col-toggle on" data-col="status">
+                <svg class="vm-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                <span>Status</span>
+              </div>
+              <div class="menu-item view-col-toggle on" data-col="timeLeft">
+                <svg class="vm-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                <span>Time Left</span>
+              </div>
+              <div class="menu-item view-col-toggle on" data-col="lastModified">
+                <svg class="vm-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                <span>Last Modification</span>
+              </div>
             </div>
           </div>
         </nav>
@@ -127,6 +145,13 @@
               </li>
             </ul>
           </div>
+          <div class="category-group" id="sidebar-queues-group" style="margin-top: 16px;">
+            <div class="group-title group-title-row">
+              <span>Queues</span>
+              <button id="btn-new-queue" class="sidebar-add-btn" type="button" title="Create new queue">+</button>
+            </div>
+            <ul class="category-list" id="queue-list"></ul>
+          </div>
         </div>
 
         <!-- Bottom Sidebar Widget: Disk Space -->
@@ -164,6 +189,11 @@
             </div>
             <span class="tb-text">Add URL</span>
           </button>
+
+          <button id="tb-batch-url" class="tb-btn" title="Batch Download (Multiple / Sequential URLs)">
+            <svg viewBox="0 0 24 24" class="tb-icon"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+            <span class="tb-text">Batch</span>
+          </button>
           
           <button id="tb-resume" class="tb-btn" title="Resume Selected Download" disabled>
             <svg viewBox="0 0 24 24" class="tb-icon"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
@@ -196,17 +226,45 @@
 
         </section>
 
+        <!-- Queue Control Bar (shown when viewing a queue in the sidebar) -->
+        <section class="queue-bar" id="queue-bar" style="display:none;">
+          <div class="queue-bar-info">
+            <span class="queue-bar-title" id="queue-bar-title">Main Queue</span>
+            <span class="queue-bar-meta" id="queue-bar-meta">0 items</span>
+          </div>
+          <div class="queue-bar-actions">
+            <div class="queue-conc-wrap" id="queue-conc-wrap" style="display:none;">
+              <span>Parallel:</span>
+              <div class="custom-select custom-select-compact" id="queue-conc-select">
+                <button class="custom-select-trigger" type="button">
+                  <span class="custom-select-value">1 (Sequential)</span>
+                  <svg class="custom-select-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
+                <div class="custom-select-options">
+                  <div class="custom-select-option selected" data-value="1">1 (Sequential)</div>
+                  <div class="custom-select-option" data-value="2">2</div>
+                  <div class="custom-select-option" data-value="3">3</div>
+                  <div class="custom-select-option" data-value="5">5</div>
+                </div>
+              </div>
+            </div>
+            <button id="queue-start-btn" class="modal-btn modal-btn-primary queue-bar-btn" type="button">Start Queue</button>
+            <button id="queue-stop-btn" class="modal-btn modal-btn-secondary queue-bar-btn" type="button">Stop Queue</button>
+            <button id="queue-delete-btn" class="modal-btn modal-btn-danger queue-bar-btn" type="button" style="display:none;">Delete</button>
+          </div>
+        </section>
+
         <!-- Main Downloads Table -->
         <section class="table-container">
           <table class="downloads-table" id="downloads-table">
             <thead>
               <tr>
                 <th width="40" class="cb-cell"><input type="checkbox" id="th-select-all" /></th>
-                <th>Name</th>
-                <th width="100">Size</th>
-                <th width="140">Status</th>
-                <th width="110">Time Left</th>
-                <th width="160">Last Modification</th>
+                <th class="sortable-th" data-sort="name"><span>Name</span><span class="sort-arrow"></span></th>
+                <th width="100" class="sortable-th col-size" data-sort="size"><span>Size</span><span class="sort-arrow"></span></th>
+                <th width="150" class="sortable-th col-status" data-sort="status"><span>Status</span><span class="sort-arrow"></span></th>
+                <th width="110" class="sortable-th col-time" data-sort="timeLeft"><span>Time Left</span><span class="sort-arrow"></span></th>
+                <th width="160" class="sortable-th col-modified" data-sort="lastModified"><span>Last Modification</span><span class="sort-arrow"></span></th>
               </tr>
             </thead>
             <tbody id="table-body">
@@ -287,7 +345,15 @@
     <div class="menu-separator"></div>
     <div class="menu-item" data-action="add-queue">
       <svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
-      <span>Add to queue</span>
+      <span>Add to Queue…</span>
+    </div>
+    <div class="menu-item ctx-queue-only" data-action="queue-up" style="display:none;">
+      <svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"></polyline></svg>
+      <span>Move Up in Queue</span>
+    </div>
+    <div class="menu-item ctx-queue-only" data-action="queue-down" style="display:none;">
+      <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
+      <span>Move Down in Queue</span>
     </div>
     <div class="menu-item" data-action="delete">
       <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
@@ -397,6 +463,36 @@
               </div>
               <div class="opt-row-control">
                 <div class="toggle-switch on" id="opt-startup-toggle" title="Start ODM with Windows"><div class="toggle-knob"></div></div>
+              </div>
+            </div>
+            <div class="opt-divider"></div>
+            <div class="opt-row">
+              <div class="opt-row-info">
+                <span class="opt-row-title">Sort into Category Folders</span>
+                <span class="opt-row-desc">Automatically save files into subfolders by type (Videos, Music, Compressed, Programs, Documents, APKs, Images).</span>
+              </div>
+              <div class="opt-row-control">
+                <div class="toggle-switch" id="opt-cat-folders-toggle" title="Sort downloads into category subfolders"><div class="toggle-knob"></div></div>
+              </div>
+            </div>
+            <div class="opt-divider"></div>
+            <div class="opt-row">
+              <div class="opt-row-info">
+                <span class="opt-row-title">Completion Notification</span>
+                <span class="opt-row-desc">Show a Windows desktop notification when a download finishes.</span>
+              </div>
+              <div class="opt-row-control">
+                <div class="toggle-switch on" id="opt-notify-toggle" title="Show Windows notification when download completes"><div class="toggle-knob"></div></div>
+              </div>
+            </div>
+            <div class="opt-divider"></div>
+            <div class="opt-row">
+              <div class="opt-row-info">
+                <span class="opt-row-title">Completion Sound</span>
+                <span class="opt-row-desc">Play a subtle notification sound when a download completes.</span>
+              </div>
+              <div class="opt-row-control">
+                <div class="toggle-switch on" id="opt-sound-toggle" title="Play sound when download completes"><div class="toggle-knob"></div></div>
               </div>
             </div>
           </div>
@@ -595,6 +691,190 @@
           </table>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Batch Download Modal: multi-URL paste, .txt import, sequential patterns -->
+  <div id="batch-modal" class="modal-overlay">
+    <div class="modal-container batch-container">
+      <div class="modal-header">
+        <h3 class="modal-title">Batch Download</h3>
+        <button id="batch-modal-close" class="modal-close-btn">
+          <svg viewBox="0 0 24 24" width="20" height="20"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="dd-tabs batch-tabs">
+        <button class="dd-tab batch-tab active" data-batch-tab="list" type="button">
+          <span>URL List / .txt</span>
+        </button>
+        <button class="dd-tab batch-tab" data-batch-tab="sequence" type="button">
+          <span>Sequential Pattern</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="batch-pane-list" class="batch-pane">
+          <div class="form-group">
+            <div class="batch-label-row">
+              <label class="field-label" for="batch-urls">Download URLs (one per line, supports inline ranges like [01-50])</label>
+              <div class="batch-inline-btns">
+                <button id="batch-paste-btn" class="modal-btn modal-btn-secondary batch-mini-btn" type="button">Paste</button>
+                <button id="batch-import-btn" class="modal-btn modal-btn-secondary batch-mini-btn" type="button">Import .txt</button>
+                <button id="batch-clear-btn" class="modal-btn modal-btn-secondary batch-mini-btn" type="button">Clear</button>
+              </div>
+            </div>
+            <textarea id="batch-urls" class="batch-textarea" rows="7" placeholder="https://example.com/file1.zip&#10;https://example.com/file2.zip&#10;https://example.com/part[01-10].mp4" spellcheck="false"></textarea>
+          </div>
+        </div>
+
+        <div id="batch-pane-sequence" class="batch-pane" style="display:none;">
+          <div class="form-group">
+            <label class="field-label" for="batch-pattern-url">URL Pattern (use * where the number goes)</label>
+            <input id="batch-pattern-url" type="text" placeholder="https://example.com/files/dosya*.zip" spellcheck="false" />
+          </div>
+          <div class="batch-seq-grid">
+            <div class="form-group">
+              <label class="field-label" for="batch-from">From</label>
+              <input id="batch-from" type="number" value="1" min="0" />
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="batch-to">To</label>
+              <input id="batch-to" type="number" value="10" min="0" />
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="batch-pad">Zero-pad</label>
+              <input id="batch-pad" type="number" value="2" min="0" max="8" />
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="batch-step">Step</label>
+              <input id="batch-step" type="number" value="1" min="1" />
+            </div>
+          </div>
+          <div class="batch-preview-box">
+            <div class="batch-preview-title">Preview</div>
+            <div id="batch-pattern-preview" class="batch-preview-lines">Enter a URL containing * to preview generated links.</div>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="field-label" for="batch-folder">Save Folder (Optional)</label>
+          <div class="input-row">
+            <input id="batch-folder" type="text" placeholder="Leave empty to use default folder" spellcheck="false" />
+            <button id="batch-browse-btn" class="modal-btn modal-btn-secondary" type="button">Browse</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <span class="field-label">Queue</span>
+          <div class="custom-select" id="batch-queue-select">
+            <button class="custom-select-trigger" type="button">
+              <span class="custom-select-value">Main Queue (Start immediately)</span>
+              <svg class="custom-select-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </button>
+            <div class="custom-select-options"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer batch-footer">
+        <span id="batch-count-label" class="batch-count-label">0 links ready</span>
+        <div class="batch-footer-btns">
+          <button id="batch-cancel-btn" class="modal-btn modal-btn-secondary" type="button">Cancel</button>
+          <button id="batch-start-btn" class="modal-btn modal-btn-primary" type="button">Add Downloads</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Move / Rename Modal (real file move/rename on disk) -->
+  <div id="rename-modal" class="modal-overlay">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h3 class="modal-title">Move / Rename File</h3>
+        <button id="rename-modal-close" class="modal-close-btn">
+          <svg viewBox="0 0 24 24" width="20" height="20"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label class="field-label" for="rename-name-input">File Name</label>
+          <input id="rename-name-input" type="text" spellcheck="false" />
+        </div>
+        <div class="form-group">
+          <label class="field-label" for="rename-dir-input">Destination Folder</label>
+          <div class="input-row">
+            <input id="rename-dir-input" type="text" spellcheck="false" />
+            <button id="rename-browse-btn" class="modal-btn modal-btn-secondary" type="button">Browse</button>
+          </div>
+        </div>
+        <p id="rename-error" class="rename-error" style="display:none;"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="rename-cancel-btn" class="modal-btn modal-btn-secondary" type="button">Cancel</button>
+        <button id="rename-save-btn" class="modal-btn modal-btn-primary" type="button">Move / Rename</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Queue Picker / New Queue Modal -->
+  <div id="queue-modal" class="modal-overlay">
+    <div class="modal-container dialog-container">
+      <div class="modal-header">
+        <h3 class="modal-title" id="queue-modal-title">Add to Queue</h3>
+        <button id="queue-modal-close" class="modal-close-btn">
+          <svg viewBox="0 0 24 24" width="20" height="20"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="queue-pick-section">
+          <div class="form-group">
+            <span class="field-label">Select Queue</span>
+            <div class="custom-select" id="queue-pick-select">
+              <button class="custom-select-trigger" type="button">
+                <span class="custom-select-value">Main Queue</span>
+                <svg class="custom-select-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </button>
+              <div class="custom-select-options"></div>
+            </div>
+          </div>
+        </div>
+        <div id="queue-create-section" style="display:none;">
+          <div class="form-group">
+            <label class="field-label" for="queue-new-name">Queue Name</label>
+            <input id="queue-new-name" type="text" placeholder="e.g. Night Downloads" spellcheck="false" />
+          </div>
+          <div class="form-group">
+            <span class="field-label">Simultaneous Downloads in this Queue</span>
+            <div class="custom-select" id="queue-new-conc">
+              <button class="custom-select-trigger" type="button">
+                <span class="custom-select-value">1 (Sequential — next starts when current finishes)</span>
+                <svg class="custom-select-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </button>
+              <div class="custom-select-options">
+                <div class="custom-select-option selected" data-value="1">1 (Sequential — next starts when current finishes)</div>
+                <div class="custom-select-option" data-value="2">2</div>
+                <div class="custom-select-option" data-value="3">3</div>
+                <div class="custom-select-option" data-value="5">5</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="queue-modal-cancel" class="modal-btn modal-btn-secondary" type="button">Cancel</button>
+        <button id="queue-modal-confirm" class="modal-btn modal-btn-primary" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drop-in URL Overlay (shown when dragging links from browser onto ODM) -->
+  <div id="link-drop-overlay" class="link-drop-overlay" style="display:none;">
+    <div class="link-drop-card">
+      <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+        <polyline points="7 10 12 15 17 10"></polyline>
+        <line x1="12" y1="15" x2="12" y2="3"></line>
+      </svg>
+      <div class="link-drop-title">Drop link to download</div>
+      <div class="link-drop-sub">Release to add URL(s) to Open Download Manager</div>
     </div>
   </div>
 
