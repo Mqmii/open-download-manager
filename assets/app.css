@@ -2003,6 +2003,58 @@ input[type="checkbox"]:checked::after {
   -webkit-user-select: text;   /* allow copying individual values */
 }
 
+.prop-url-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.prop-url-text {
+  word-break: break-all;
+  line-height: 1.45;
+}
+
+.prop-url-text.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.prop-url-text.is-expanded {
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background-color: var(--bg-main);
+  border: 1px solid var(--border-color);
+}
+
+.prop-url-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  -webkit-user-select: none;
+}
+
+.prop-inline-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.prop-inline-btn:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
+  border-color: var(--accent);
+}
+
 /* Loading / fallback note inside the media sections container */
 .prop-note {
   font-size: 12px;

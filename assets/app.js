@@ -2163,6 +2163,46 @@ function propKvRowsHtml(pairs) {
     `<span class="prop-val">${escapeHtml(v)}</span></div>`).join('');
 }
 
+function propUrlRowHtml(url) {
+  const str = String(url || '');
+  const isLong = str.length > 100;
+  const toggleBtn = isLong
+    ? `<button type="button" class="prop-inline-btn" data-prop-action="toggle-url">Show full URL</button>`
+    : '';
+  const copyBtn = str
+    ? `<button type="button" class="prop-inline-btn" data-prop-action="copy-url">Copy URL</button>`
+    : '';
+  const actionsHtml = (toggleBtn || copyBtn)
+    ? `<div class="prop-url-actions">${toggleBtn}${copyBtn}</div>`
+    : '';
+  return `<div class="prop-kv-row"><span class="prop-key">URL</span>` +
+    `<div class="prop-val prop-url-wrap">` +
+    `<div class="prop-url-text${isLong ? ' is-clamped' : ''}">${escapeHtml(str || '--')}</div>` +
+    `${actionsHtml}</div></div>`;
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
+
 // Parse MediaInfo's sectioned text output (blocks separated by blank lines;
 // first line of each block is the section name, then "Key : Value" lines)
 // into [{name, pairs: [[k, v], ...]}, ...].
@@ -2237,14 +2277,15 @@ function openPropertiesModal(dl) {
   propMediaInfoRaw = '';
 
   // Download details card, filled from the row's record.
-  el.propCard.innerHTML = propKvRowsHtml([
-    ['Name',          dl.name],
-    ['URL',           dl.url],
-    ['Save Path',     dl.path || '(not set)'],
-    ['Size',          dl.size],
-    ['Status',        capitalize(dl.status)],
-    ['Last Modified', dl.lastModified || '--'],
-  ]);
+  el.propCard.innerHTML =
+    propKvRowsHtml([['Name', dl.name]]) +
+    propUrlRowHtml(dl.url) +
+    propKvRowsHtml([
+      ['Save Path',     dl.path || '(not set)'],
+      ['Size',          dl.size],
+      ['Status',        capitalize(dl.status)],
+      ['Last Modified', dl.lastModified || '--'],
+    ]);
 
   if (el.propChecksumInput) {
     el.propChecksumInput.value = dl.expectedHash || '';
@@ -2299,6 +2340,32 @@ function setupPropertiesEventListeners() {
     if (propModalDrag && propModalDrag.consumeDrag()) return; // drag, not a click
     if (e.target === el.propModal) closePropertiesModal();
   });
+
+  if (el.propCard) {
+    el.propCard.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-prop-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-prop-action');
+      if (action === 'toggle-url') {
+        const textEl = el.propCard.querySelector('.prop-url-text');
+        if (!textEl) return;
+        const expanded = textEl.classList.toggle('is-expanded');
+        textEl.classList.toggle('is-clamped', !expanded);
+        btn.textContent = expanded ? 'Show less' : 'Show full URL';
+      } else if (action === 'copy-url') {
+        const url = propCurrentDl ? (propCurrentDl.url || '') : '';
+        if (!url) return;
+        const ok = await copyTextToClipboard(url);
+        if (ok) {
+          btn.textContent = 'Copied!';
+          showStatusToast('URL copied to clipboard.');
+          setTimeout(() => { btn.textContent = 'Copy URL'; }, 1500);
+        } else {
+          showStatusToast('Could not access the clipboard.');
+        }
+      }
+    });
+  }
 
   el.propCopyBtn.addEventListener('click', async () => {
     const dl = propCurrentDl;
