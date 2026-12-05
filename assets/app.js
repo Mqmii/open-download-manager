@@ -805,6 +805,35 @@ function updateSortHeaderIndicators() {
   });
 }
 
+// Split a filename into head + tail so CSS can middle-truncate long names while
+// preserving the file extension and trailing distinguishing characters.
+function splitFileNameForTruncation(rawName) {
+  const str = String(rawName || '');
+  if (str.length <= 16) return { head: str, tail: '' };
+
+  let extStart = -1;
+  const doubleExtMatch = str.match(/(\.tar\.(?:gz|xz|bz2|zst))$/i);
+  if (doubleExtMatch && doubleExtMatch.index > 0) {
+    extStart = doubleExtMatch.index;
+  } else {
+    const lastDot = str.lastIndexOf('.');
+    if (lastDot > 0 && lastDot < str.length - 1 && (str.length - lastDot) <= 10) {
+      extStart = lastDot;
+    }
+  }
+
+  if (extStart > 0) {
+    const stem = str.slice(0, extStart);
+    const ext = str.slice(extStart);
+    if (stem.length > 8) {
+      return { head: stem.slice(0, -4), tail: stem.slice(-4) + ext };
+    }
+    return { head: stem, tail: ext };
+  }
+
+  return { head: str.slice(0, -6), tail: str.slice(-6) };
+}
+
 // Render Table Rows
 function renderTable() {
   _activeRowCache.clear();
@@ -886,6 +915,11 @@ function renderTable() {
     if (isSelected) rowClasses.push('selected');
     if (isDraggable) rowClasses.push('draggable-row');
 
+    const nameParts = splitFileNameForTruncation(dl.name);
+    const titleHtml = nameParts.tail
+      ? `<span class="file-title-head">${escapeHtml(nameParts.head)}</span><span class="file-title-tail">${escapeHtml(nameParts.tail)}</span>`
+      : `<span class="file-title-head">${escapeHtml(nameParts.head)}</span>`;
+
     return `
       <tr data-id="${id}" class="${rowClasses.join(' ')}">
         <td class="cb-cell"><input type="checkbox" class="row-checkbox" data-id="${id}" ${dl.checked ? 'checked' : ''} /></td>
@@ -893,7 +927,7 @@ function renderTable() {
           <div class="file-name-cell">
             <div class="file-icon">${getFileIcon(dl.name)}</div>
             <div class="file-info">
-              <span class="file-title" title="${name}">${name}</span>
+              <span class="file-title" data-full-name="${name}">${titleHtml}</span>
               <span class="file-subtitle">${escapeHtml(getFileExtension(dl.name))}${hashBadge}</span>
               ${isDownloading ? `
                 <div class="progress-wrapper">
@@ -1242,7 +1276,9 @@ function setupEventListeners() {
   // Sortable table column headers
   if (el.downloadsTable) {
     el.downloadsTable.querySelectorAll('th.sortable-th').forEach(th => {
-      th.addEventListener('click', () => {
+      th.addEventListener('click', (e) => {
+        if (Date.now() < suppressSortClickUntil) return;
+        if (e.target.closest('.col-resize-handle')) return;
         const key = th.getAttribute('data-sort');
         if (!key) return;
         if (viewPrefs.sortKey === key) {
@@ -1380,6 +1416,8 @@ function setupEventListeners() {
   });
 
   setupViewMenu();
+  setupColumnResizing();
+  setupFilenameTooltip();
   setupOptionsEventListeners();
   setupPropertiesEventListeners();
   setupDownloadDetailListeners();
@@ -1389,6 +1427,23 @@ function setupEventListeners() {
   setupKeyboardShortcuts();
   setupHtmlDropFallback();
 }
+
+const CB_COL_WIDTH = 44;
+const DEFAULT_COL_WIDTHS = {
+  name: null,
+  size: 100,
+  status: 130,
+  timeLeft: 100,
+  lastModified: 160
+};
+const MIN_COL_WIDTHS = {
+  name: 160,
+  size: 65,
+  status: 85,
+  timeLeft: 70,
+  lastModified: 110
+};
+let suppressSortClickUntil = 0;
 
 // ---- View menu (top nav): persisted layout, column visibility & sorting ----
 const DEFAULT_VIEW_PREFS = {
@@ -1401,11 +1456,13 @@ const DEFAULT_VIEW_PREFS = {
     status: true,
     timeLeft: true,
     lastModified: true
-  }
+  },
+  columnWidths: {}
 };
 let viewPrefs = {
   ...DEFAULT_VIEW_PREFS,
-  columns: { ...DEFAULT_VIEW_PREFS.columns }
+  columns: { ...DEFAULT_VIEW_PREFS.columns },
+  columnWidths: {}
 };
 
 function saveViewPrefs() {
@@ -1420,12 +1477,186 @@ function loadViewPrefs() {
       viewPrefs = {
         ...DEFAULT_VIEW_PREFS,
         ...parsed,
-        columns: { ...DEFAULT_VIEW_PREFS.columns, ...(parsed.columns || {}) }
+        columns: { ...DEFAULT_VIEW_PREFS.columns, ...(parsed.columns || {}) },
+        columnWidths: (parsed.columnWidths && typeof parsed.columnWidths === 'object')
+          ? { ...parsed.columnWidths }
+          : {}
       };
     }
   } catch (e) {
-    viewPrefs = { ...DEFAULT_VIEW_PREFS, columns: { ...DEFAULT_VIEW_PREFS.columns } };
+    viewPrefs = {
+      ...DEFAULT_VIEW_PREFS,
+      columns: { ...DEFAULT_VIEW_PREFS.columns },
+      columnWidths: {}
+    };
   }
+}
+
+function applyColumnWidths() {
+  if (!el.downloadsTable) return;
+  const container = el.downloadsTable.closest('.table-container');
+  let availW = 0;
+  if (container) {
+    const cs = window.getComputedStyle(container);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    availW = Math.max(0, container.clientWidth - padX);
+  }
+
+  const cols = viewPrefs.columns || DEFAULT_VIEW_PREFS.columns;
+  const custom = viewPrefs.columnWidths || {};
+  const otherKeys = ['size', 'status', 'timeLeft', 'lastModified'].filter(k => cols[k] !== false);
+
+  const widths = { cb: CB_COL_WIDTH };
+  let otherSum = 0;
+  otherKeys.forEach(k => {
+    const w = Math.max(MIN_COL_WIDTHS[k], Number(custom[k]) || DEFAULT_COL_WIDTHS[k]);
+    widths[k] = w;
+    otherSum += w;
+  });
+
+  const hasCustomName = Number.isFinite(Number(custom.name)) && Number(custom.name) > 0;
+  widths.name = hasCustomName
+    ? Math.max(MIN_COL_WIDTHS.name, Number(custom.name))
+    : Math.max(MIN_COL_WIDTHS.name, availW > 0 ? (availW - CB_COL_WIDTH - otherSum) : 320);
+
+  let totalW = CB_COL_WIDTH + widths.name + otherSum;
+  if (availW > 0 && totalW < availW) {
+    const slack = availW - totalW;
+    const fillerKey = otherKeys.length > 0 ? otherKeys[otherKeys.length - 1] : 'name';
+    widths[fillerKey] += slack;
+    totalW = availW;
+  }
+
+  el.downloadsTable.style.width = (availW > 0 ? Math.max(availW, totalW) : totalW) + 'px';
+  el.downloadsTable.querySelectorAll('thead th[data-col-key]').forEach(th => {
+    const key = th.getAttribute('data-col-key');
+    if (widths[key] !== undefined) {
+      th.style.width = widths[key] + 'px';
+    }
+  });
+}
+
+function setupColumnResizing() {
+  if (!el.downloadsTable) return;
+
+  el.downloadsTable.querySelectorAll('.col-resize-handle').forEach(handle => {
+    handle.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    handle.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const colKey = handle.getAttribute('data-resize-col');
+      if (!colKey) return;
+      if (viewPrefs.columnWidths && Object.prototype.hasOwnProperty.call(viewPrefs.columnWidths, colKey)) {
+        delete viewPrefs.columnWidths[colKey];
+        saveViewPrefs();
+        applyColumnWidths();
+      }
+    });
+
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const colKey = handle.getAttribute('data-resize-col');
+      const th = handle.closest('th');
+      if (!colKey || !th) return;
+
+      const startX = e.clientX;
+      const startW = th.getBoundingClientRect().width;
+      const minW = MIN_COL_WIDTHS[colKey] || 65;
+
+      handle.classList.add('resizing');
+      document.body.classList.add('col-resizing');
+
+      const onMouseMove = (moveEvent) => {
+        const nextW = Math.max(minW, Math.round(startW + (moveEvent.clientX - startX)));
+        if (!viewPrefs.columnWidths) viewPrefs.columnWidths = {};
+        viewPrefs.columnWidths[colKey] = nextW;
+        applyColumnWidths();
+      };
+
+      const onMouseUp = () => {
+        document.removeEventListener('mousemove', onMouseMove);
+        document.removeEventListener('mouseup', onMouseUp);
+        handle.classList.remove('resizing');
+        document.body.classList.remove('col-resizing');
+        suppressSortClickUntil = Date.now() + 250;
+        saveViewPrefs();
+      };
+
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+    });
+  });
+
+  window.addEventListener('resize', applyColumnWidths);
+  applyColumnWidths();
+}
+
+function setupFilenameTooltip() {
+  const tip = document.getElementById('filename-tooltip');
+  if (!tip || !el.tableBody) return;
+
+  let activeTarget = null;
+  const hideTip = () => {
+    activeTarget = null;
+    tip.classList.remove('visible');
+  };
+
+  el.tableBody.addEventListener('mouseover', (e) => {
+    const titleEl = e.target.closest('.file-title');
+    if (!titleEl || titleEl === activeTarget) return;
+
+    const head = titleEl.querySelector('.file-title-head');
+    if (!head || head.scrollWidth <= head.clientWidth + 1) {
+      hideTip();
+      return;
+    }
+
+    const fullName = titleEl.getAttribute('data-full-name') || '';
+    if (!fullName) {
+      hideTip();
+      return;
+    }
+
+    activeTarget = titleEl;
+    tip.textContent = fullName;
+    tip.style.left = '-9999px';
+    tip.style.top = '-9999px';
+    tip.classList.add('visible');
+
+    const rect = titleEl.getBoundingClientRect();
+    const tipRect = tip.getBoundingClientRect();
+    const margin = 8;
+
+    let left = rect.left;
+    if (left + tipRect.width > window.innerWidth - margin) {
+      left = Math.max(margin, window.innerWidth - tipRect.width - margin);
+    }
+
+    let top = rect.top - tipRect.height - 6;
+    if (top < margin) {
+      top = rect.bottom + 6;
+    }
+
+    tip.style.left = Math.round(left) + 'px';
+    tip.style.top = Math.round(top) + 'px';
+  });
+
+  el.tableBody.addEventListener('mouseout', (e) => {
+    if (!activeTarget) return;
+    const related = e.relatedTarget;
+    if (related && activeTarget.contains(related)) return;
+    hideTip();
+  });
+
+  const container = el.downloadsTable ? el.downloadsTable.closest('.table-container') : null;
+  if (container) container.addEventListener('scroll', hideTip);
+  document.addEventListener('mousedown', hideTip);
 }
 
 function applyViewPrefs() {
@@ -1447,6 +1678,7 @@ function applyViewPrefs() {
     item.classList.toggle('on', cols[col] !== false);
   });
   updateSortHeaderIndicators();
+  applyColumnWidths();
 }
 
 function setupViewMenu() {

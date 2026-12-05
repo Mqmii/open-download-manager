@@ -626,12 +626,14 @@ body.hide-disk .disk-widget {
      reliably in the embedded webview). Side/bottom pad stays. */
   padding: 0 var(--table-pad) var(--table-pad);
   overflow-y: auto;
+  overflow-x: auto;
   position: relative;
   min-height: 0;
 }
 
 .downloads-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   text-align: left;
 }
@@ -734,6 +736,7 @@ input[type="checkbox"]:checked::after {
   align-items: center;
   gap: 12px;
   position: relative;
+  min-width: 0;
 }
 
 .file-icon {
@@ -761,16 +764,30 @@ input[type="checkbox"]:checked::after {
   flex-direction: column;
   gap: 2px;
   flex: 1;
+  min-width: 0;
 }
 
 .file-title {
   font-weight: 500;
   font-size: 13px;
   color: var(--text-primary);
-  white-space: nowrap;
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.file-title-head {
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 320px;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.file-title-tail {
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .file-subtitle {
@@ -2324,10 +2341,83 @@ input[type="checkbox"]:checked::after {
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .downloads-table th.sortable-th:hover {
   color: var(--text-primary);
+}
+
+.downloads-table td.col-size,
+.downloads-table td.col-time,
+.downloads-table td.col-modified {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.downloads-table td.col-status {
+  overflow: hidden;
+}
+
+.col-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 7px;
+  height: 100%;
+  cursor: ew-resize;
+  z-index: 20;
+}
+
+.col-resize-handle::after {
+  content: '';
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  right: 1px;
+  width: 2px;
+  border-radius: 1px;
+  background-color: transparent;
+  transition: background-color 0.12s ease;
+}
+
+.col-resize-handle:hover::after,
+.col-resize-handle.resizing::after {
+  background-color: var(--accent);
+}
+
+body.col-resizing,
+body.col-resizing * {
+  cursor: ew-resize !important;
+  user-select: none !important;
+}
+
+/* Instant tooltip for truncated filenames */
+.filename-tooltip {
+  position: fixed;
+  z-index: 9500;
+  max-width: min(560px, calc(100vw - 24px));
+  padding: 6px 10px;
+  border-radius: 8px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  word-break: break-word;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity 0.1s ease, transform 0.1s ease;
+}
+
+.filename-tooltip.visible {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 .sort-arrow {
