@@ -3793,6 +3793,21 @@ function openDownloadedFileWith(dl) {
   OpenWith(dl.path);
 }
 
+async function promptRemoveMissingFile(dl) {
+  if (!dl) return;
+  const choice = await showDialog({
+    title: 'File Not Found',
+    message: `"${dl.name}" no longer exists on disk.\nDo you want to remove it from the download list?`,
+    buttons: [
+      { label: 'Remove from List', kind: 'modal-btn-danger', value: 'remove' },
+      { label: 'Cancel', kind: 'modal-btn-secondary', value: 'cancel' }
+    ]
+  });
+  if (choice === 'remove') {
+    deleteRows([dl], false);
+  }
+}
+
 function openDownloadedFile(dl) {
   if (!dl) return;
   if (dl.status !== 'finished') {
@@ -3801,6 +3816,10 @@ function openDownloadedFile(dl) {
   }
   if (!dl.path) {
     showStatusToast('File path is not available.');
+    return;
+  }
+  if (typeof FileExists === 'function' && !FileExists(dl.path)) {
+    promptRemoveMissingFile(dl);
     return;
   }
   if (typeof OpenFile !== 'function') {
@@ -3817,6 +3836,10 @@ function openDownloadedFile(dl) {
 function openContainingFolder(dl) {
   if (!dl || !dl.path) {
     showStatusToast('File path is not available.');
+    return;
+  }
+  if (typeof FileExists === 'function' && !FileExists(dl.path)) {
+    promptRemoveMissingFile(dl);
     return;
   }
   if (typeof OpenFolder !== 'function') {

@@ -1614,6 +1614,8 @@ void ODMApp::OnDOMReady(ultralight::View* caller,
         BindJSCallbackWithRetval(&ODMApp::JS_OpenWith);
     global["OpenFolder"] =
         BindJSCallbackWithRetval(&ODMApp::JS_OpenFolder);
+    global["FileExists"] =
+        BindJSCallbackWithRetval(&ODMApp::JS_FileExists);
     global["OpenDownloadsFolder"] =
         BindJSCallbackWithRetval(&ODMApp::JS_OpenDownloadsFolder);
     global["DeleteFile"] =
@@ -2588,6 +2590,17 @@ ODMApp::JS_InstallUpdate(const ultralight::JSObject& thisObj,
             });
         });
     return ultralight::JSValue(true);
+}
+
+ultralight::JSValue
+ODMApp::JS_FileExists(const ultralight::JSObject&,
+                      const ultralight::JSArgs& args) {
+    if (args.size() < 1 || !args[0].IsString())
+        return ultralight::JSValue(false);
+    std::string file_path = ToStdStr(args[0].ToString());
+    if (file_path.empty()) return ultralight::JSValue(false);
+    std::error_code ec;
+    return ultralight::JSValue(fs::exists(fs::u8path(file_path), ec) && !ec);
 }
 
 ultralight::JSValue

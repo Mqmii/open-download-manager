@@ -86,6 +86,8 @@ private:
                                     const ultralight::JSArgs& args);
     ultralight::JSValue JS_OpenFolder(const ultralight::JSObject& thisObj,
                                       const ultralight::JSArgs& args);
+    ultralight::JSValue JS_FileExists(const ultralight::JSObject& thisObj,
+                                      const ultralight::JSArgs& args);
     ultralight::JSValue JS_OpenDownloadsFolder(const ultralight::JSObject& thisObj,
                                                const ultralight::JSArgs& args);
     // Open the releases page in the default browser. Takes no argument: the
