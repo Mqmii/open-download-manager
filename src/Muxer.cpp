@@ -56,8 +56,13 @@ bool MuxAvTracks(const std::string& video_path,
     bool ok = false;
 
     do {
+        const bool has_audio = !audio_path.empty();
         if (!OpenInput(video_path, ins[0], err)) break;
-        if (!OpenInput(audio_path, ins[1], err)) break;
+        if (has_audio) {
+            if (!OpenInput(audio_path, ins[1], err)) break;
+        } else {
+            ins[1].eof = true;
+        }
 
         if (avformat_alloc_output_context2(&out, nullptr, nullptr,
                                            out_path.c_str()) < 0 || !out) {
@@ -65,9 +70,10 @@ bool MuxAvTracks(const std::string& video_path,
             break;
         }
 
-        // Copy every audio/video stream of both inputs into the output.
+        // Copy every audio/video stream of all open inputs into the output.
         bool map_err = false;
         for (auto& in : ins) {
+            if (!in.ctx) continue;
             in.map.assign(in.ctx->nb_streams, -1);
             for (unsigned i = 0; i < in.ctx->nb_streams; ++i) {
                 const AVCodecParameters* par = in.ctx->streams[i]->codecpar;

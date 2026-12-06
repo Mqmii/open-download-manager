@@ -38,7 +38,8 @@
                                      it.kind === 'youtube' ||
                                      it.kind === 'vimeo' ||
                                      (it.kind === 'dash' &&
-                                      (it.paired || (it.isMpd && !it.drm && !it.live))));
+                                      (it.paired || it.videoOnly ||
+                                       (it.isMpd && !it.drm && !it.live))));
   const KIND_TAGS = { dash: 'DASH' };
   // Nicer display names than raw extensions for stream types.
   const KIND_LABEL = { hls: 'HLS', dash: 'DASH', youtube: 'YT', vimeo: 'Vimeo' };
@@ -68,11 +69,13 @@
       .catch(() => { if (ytHeightsPending === key) ytHeightsPending = ''; });
   }
 
-  // blob: url -> Set(xpv_asset_id) reported by mse_probe.js. This is what
-  // makes "which video did the user click" a fact instead of a guess: the
-  // probe watches the player feed bytes into each <video>'s MediaSource and
-  // tells us where those bytes came from.
+  // blob: url -> Set(segment urls) and Set(xpv_asset_id) reported by
+  // mse_probe.js. Watching which CDN segment bytes the player feeds into each
+  // <video>'s MediaSource makes "which video did the user hover" a site-
+  // agnostic fact instead of a guess.
+  const MAX_BLOBS = 64;
   const blobAssets = new Map();
+  const blobUrls = new Map();
 
   // The asset id lives in the base64 `efg` param Meta puts on every rung URL.
   function assetOfUrl(u) {
@@ -85,13 +88,32 @@
   }
 
   function bindAsset(blob, url) {
+    if (!blob || !url) return false;
+    let changed = false;
+    let uset = blobUrls.get(blob);
+    if (!uset) {
+      if (blobUrls.size >= MAX_BLOBS) blobUrls.delete(blobUrls.keys().next().value);
+      uset = new Set();
+      blobUrls.set(blob, uset);
+    }
+    if (!uset.has(url)) {
+      uset.add(url);
+      changed = true;
+    }
     const id = assetOfUrl(url);
-    if (!blob || !id) return false;
-    let set = blobAssets.get(blob);
-    if (!set) { set = new Set(); blobAssets.set(blob, set); }
-    if (set.has(id)) return false;
-    set.add(id);
-    return true;
+    if (id) {
+      let aset = blobAssets.get(blob);
+      if (!aset) {
+        if (blobAssets.size >= MAX_BLOBS) blobAssets.delete(blobAssets.keys().next().value);
+        aset = new Set();
+        blobAssets.set(blob, aset);
+      }
+      if (!aset.has(id)) {
+        aset.add(id);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   window.addEventListener('message', (e) => {
@@ -739,6 +761,97 @@
     return document.title || '';
   }
 
+  const MANIFEST_SUBDIRS = new Set([
+    'pl', 'playlist', 'playlists', 'manifest', 'manifests',
+    'hls', 'dash', 'm3u8', 'mpd', 'master', 'smil', 'index'
+  ]);
+
+  function looksLikeVideoId(seg) {
+    if (!seg || seg.length < 6) return false;
+    return /\d{5,}/.test(seg) ||
+      (/^[a-f0-9_-]{12,}$/i.test(seg) && /\d/.test(seg)) ||
+      (/^[a-z0-9_-]{10,}$/i.test(seg) && /\d/.test(seg) && /[a-z]/i.test(seg));
+  }
+
+  function dirSegments(u) {
+    try {
+      const x = new URL(u);
+      const dir = x.pathname.slice(0, x.pathname.lastIndexOf('/') + 1);
+      return { origin: x.origin, pathname: x.pathname, segs: dir.split('/').filter(Boolean) };
+    } catch (e) { return null; }
+  }
+
+  function urlStemOf(u) {
+    try {
+      const p = new URL(u).pathname;
+      const base = p.slice(p.lastIndexOf('/') + 1);
+      const dot = base.lastIndexOf('.');
+      return dot > 0 ? base.slice(0, dot) : base;
+    } catch (e) { return ''; }
+  }
+
+  // Site-agnostic match score between an MSE segment URL fed into a <video>'s
+  // SourceBuffer and a sniffed manifest/media entry. Higher scores win so flat
+  // shared directories prefer exact stem/refDir matches over coarse dir matches.
+  function scoreUrlMatch(segUrl, item) {
+    if (!segUrl || !item || !item.url) return 0;
+
+    if (item.asset) {
+      const a = typeof assetOfUrl === 'function' ? assetOfUrl(segUrl) : '';
+      if (a && a === item.asset) return 1000;
+    }
+
+    const s = dirSegments(segUrl);
+    const m = dirSegments(item.url);
+    if (!s || !m) return 0;
+
+    if (s.origin === m.origin && s.pathname === m.pathname) return 900;
+
+    let best = 0;
+
+    // Cross-origin or nested manifest reference directories from enrichHls/enrichMpd.
+    if (Array.isArray(item.refDirs) && item.refDirs.length) {
+      const segClean = segUrl.split('?')[0].split('#')[0];
+      for (const rd of item.refDirs) {
+        if (!rd) continue;
+        const rdInfo = dirSegments(rd);
+        if (rdInfo && rdInfo.segs.length >= 1 && segClean.startsWith(rd)) {
+          best = Math.max(best, 600 + rdInfo.segs.length);
+        }
+      }
+    }
+
+    if (s.origin !== m.origin) return best;
+
+    // Flat-directory stem match (e.g. /videos/clipA.m3u8 + /videos/clipA_720.mp4).
+    if (Array.isArray(item.refStems) && item.refStems.length &&
+        mediaDir(segUrl) === mediaDir(item.url)) {
+      const segStem = urlStemOf(segUrl);
+      if (segStem && item.refStems.includes(segStem)) {
+        best = Math.max(best, 700);
+      }
+    }
+
+    // Same-origin path hierarchy:
+    //  (a) Segment inside the manifest's directory (Reddit, generic CDNs).
+    //  (b) Segment & manifest in sibling subdirs (/pl/ vs /vid/, /manifest/ vs
+    //      /media/) under a shared video-id parent (X.com, Cloudflare, Mux).
+    let common = 0;
+    const minLen = Math.min(m.segs.length, s.segs.length);
+    while (common < minLen && m.segs[common] === s.segs[common]) common++;
+
+    if (m.segs.length >= 1 && common === m.segs.length) {
+      best = Math.max(best, 400 + common);
+    } else if (m.segs.length >= 2 && common === m.segs.length - 1) {
+      const mTail = m.segs[common].toLowerCase();
+      const parent = m.segs[common - 1];
+      if (MANIFEST_SUBDIRS.has(mTail) || looksLikeVideoId(parent)) {
+        best = Math.max(best, 300 + common);
+      }
+    }
+    return best;
+  }
+
   async function queryMedia(targetVideo) {
     const vid = targetVideo || activeVideo;
     let items = [];
@@ -747,27 +860,97 @@
       if (resp && Array.isArray(resp.items)) items = resp.items;
     } catch (e) { /* worker waking up or extension reloaded */ }
 
-    // Pin the list to the hovered video when the page told us which stream
-    // is HIS: keep only items from the same CDN directory. No match = that
-    // video simply hasn't streamed yet — better an honest "Searching for
-    // stream…" than offering a DIFFERENT feed video's file.
-    const dirs = vid ? mediaDirHints(vid) : new Set();
-    if (dirs.size && items.length) {
-      // YouTube and Vimeo entries have no CDN directory to match on (their
-      // url is a synthetic key, and the real hand-off is the page URL), so
-      // they are never what this filter is meant to reject.
-      items = items.filter(i => i.kind === 'youtube' || i.kind === 'vimeo' ||
-                                dirs.has(mediaDir(i.url)));
+    let pinned = false;
+    const blob = vid ? (vid.currentSrc || vid.src || '') : '';
+    const boundUrls = blob && typeof blobUrls !== 'undefined' ? blobUrls.get(blob) : null;
+    const boundAssets = blob ? blobAssets.get(blob) : null;
+
+    // 1. Universal MSE identity match (site-agnostic): mse_probe.js tells us
+    //    which exact CDN segment URLs were fed into this <video>'s MediaSource.
+    //    Searches ALL tab items including prevNav entries retained across SPA
+    //    transitions so reused players match immediately.
+    if (boundUrls && boundUrls.size && items.length) {
+      let maxScore = 0;
+      const scored = [];
+      for (const it of items) {
+        if (it.kind === 'youtube' || it.kind === 'vimeo') {
+          scored.push({ it, score: Infinity });
+          continue;
+        }
+        let s = 0;
+        for (const u of boundUrls) s = Math.max(s, scoreUrlMatch(u, it));
+        if (s > 0) {
+          scored.push({ it, score: s });
+          if (s > maxScore) maxScore = s;
+        }
+      }
+      if (maxScore > 0) {
+        // Keep items at the best specificity tier (yt/vimeo + best-scoring media).
+        const minAccept = maxScore >= 700 ? 700 : (maxScore >= 600 ? 600 : maxScore);
+        items = scored.filter(x => x.score === Infinity || x.score >= minAccept).map(x => x.it);
+        pinned = true;
+      } else if (boundAssets && boundAssets.size) {
+        // Meta video bound to an asset whose entry isn't downloadable yet:
+        // drop unrelated Meta DASH entries rather than offering a neighbour.
+        items = items.filter(i => !(i.kind === 'dash' && i.asset));
+        pinned = true;
+      } else {
+        // MSE proved this <video> is playing segments that matched NONE of the
+        // sniffed manifests yet. Drop stale prevNav items; if multiple distinct
+        // streams exist on the page, stay in "Searching for stream…" rather than
+        // guessing the wrong feed video.
+        const fresh = items.filter(i => !i.prevNav);
+        const ytVimeo = fresh.filter(i => i.kind === 'youtube' || i.kind === 'vimeo');
+        const masters = fresh.filter(i => (i.kind === 'hls' && i.master !== false) ||
+                                          (i.kind === 'dash' && (i.isMpd || i.asset)) ||
+                                          (i.kind === 'video' && !i.trackOf));
+        if (ytVimeo.length) {
+          items = ytVimeo;
+          pinned = true;
+        } else if (masters.length > 1) {
+          items = [];
+          pinned = true;
+        }
+      }
+    } else if (boundAssets && boundAssets.size && items.length) {
+      const dashItems = items.filter(i => i.kind === 'dash' && i.asset);
+      if (dashItems.length) {
+        const own = dashItems.filter(i => boundAssets.has(i.asset));
+        items = items.filter(i => !(i.kind === 'dash' && i.asset) || own.includes(i));
+        pinned = true;
+      }
     }
 
-    // Pin to the hovered X.com / Twitter video by its twimg media id so a
-    // reply or preloaded home-feed video can never hijack the download pill.
-    const twKeys = vid ? videoTwimgKeys(vid) : new Set();
+    // 2. DOM media-URL directory hints (e.g. <shreddit-player src="...m3u8"> or
+    //    direct <video src="https://...">): also matches retained prevNav items.
+    const dirs = (!pinned && vid) ? mediaDirHints(vid) : new Set();
+    if (dirs.size && items.length) {
+      items = items.filter(i => i.kind === 'youtube' || i.kind === 'vimeo' ||
+                                dirs.has(mediaDir(i.url)));
+      pinned = true;
+    }
+
+    // 3. X.com / Twitter poster media-id fallback: pins paused or pre-buffered
+    //    tweets even before MSE sees a segment append.
+    const twKeys = (!pinned && vid) ? videoTwimgKeys(vid) : new Set();
     if (twKeys.size && items.length) {
       items = items.filter(i => {
         const k = twimgVideoKey(i.url);
         return k && twKeys.has(k);
       });
+      pinned = true;
+    }
+
+    // 4. Unpinned fallback: never serve pre-SPA prevNav entries without an
+    //    identity match, so navigating between unbound videos stays clean.
+    if (!pinned) {
+      items = items.filter(i => !i.prevNav);
+      if (vid && isFinite(vid.duration) && vid.duration > 0) {
+        const vdur = vid.duration;
+        const near = i => i.dur && Math.abs(i.dur - vdur) <= 1.5;
+        if (items.some(near))
+          items = items.filter(i => !(i.kind === 'dash' && i.dur) || near(i));
+      }
     }
 
     if (!items.length && vid) {
@@ -780,29 +963,6 @@
         items = [{ url: src, kind: 'video', ext: extOf(src) || 'mp4',
                    size: 0, timeStamp: Date.now() }];
       }
-    }
-
-    // Pin to the video on screen. mediaDirHints() above cannot do it here:
-    // Instagram plays through MSE, so the element's src is a blob: url. The
-    // MSE probe binds that blob to the clips whose bytes were fed into it, so
-    // this is an identity match, not a heuristic.
-    const blob = vid ? (vid.currentSrc || vid.src || '') : '';
-    const bound = blob ? blobAssets.get(blob) : null;
-    if (bound && bound.size) {
-      const dashItems = items.filter(i => i.kind === 'dash' && i.asset);
-      if (dashItems.length) {
-        const own = dashItems.filter(i => bound.has(i.asset));
-        // Nothing of this element's is downloadable yet? Offer nothing rather
-        // than a neighbouring clip — the panel stays in its loading state.
-        items = items.filter(i => !(i.kind === 'dash' && i.asset) || own.includes(i));
-      }
-    } else if (vid && isFinite(vid.duration) && vid.duration > 0) {
-      // No binding (clip never played, or the probe missed it): fall back to
-      // clip length, which is a guess and is treated as one.
-      const vdur = vid.duration;
-      const near = i => i.dur && Math.abs(i.dur - vdur) <= 1.5;
-      if (items.some(near))
-        items = items.filter(i => !(i.kind === 'dash' && i.dur) || near(i));
     }
 
     // One HLS master = the whole video (all qualities + audio). Its variant
@@ -909,6 +1069,8 @@
       } else if (it.kind === 'dash' && it.paired) {
         // Size is the sum of both rungs, measured by HEAD in the worker.
         meta.textContent = (it.size ? fmtSize(it.size) + ' · ' : '') + 'video + audio';
+      } else if (it.kind === 'dash' && it.videoOnly) {
+        meta.textContent = (it.size ? fmtSize(it.size) + ' · ' : '') + 'video only (silent)';
       } else if (it.kind === 'dash' && it.isMpd) {
         meta.textContent = (it.res ? it.res + ' · ' : '') + 'video + audio';
       } else {
@@ -920,7 +1082,7 @@
       if (it.kind === 'dash') {
         if (it.drm) tag = 'DRM protected';
         else if (it.live) tag = 'live stream';
-        else if (!it.paired && !it.isMpd) tag = KIND_TAGS.dash;
+        else if (!it.paired && !it.videoOnly && !it.isMpd) tag = KIND_TAGS.dash;
       } else {
         tag = KIND_TAGS[it.kind];
       }
@@ -948,6 +1110,7 @@
         url: it.url,
         height: height || 0,
         audioUrl: it.audioUrl || '',   // paired DASH: muxed in by the app
+        videoOnly: !!it.videoOnly,
         ext: it.ext,
         kind: it.kind,
         title: titleForVideo(activeVideo),
@@ -1061,10 +1224,9 @@
     if (window !== window.top || location.href === lastHref) return;
     lastHref = location.href;
     hide();
-    // The old page's blob: urls are dead; keeping them only grows the map
-    // for the life of the tab. The probe still holds its own bindings, so
-    // askProbe() below repopulates whatever is still on screen.
-    blobAssets.clear();
+    // Keep blobUrls / blobAssets (already FIFO-capped at MAX_BLOBS and keyed
+    // by unique blob: UUIDs) so MSE players reused across SPA transitions
+    // stay bound with zero async gap, and still sync with the probe.
     askProbe();
     try {
       chrome.runtime.sendMessage({ t: 'ODM_MEDIA_SPA_NAV' },

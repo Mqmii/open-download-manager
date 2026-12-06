@@ -932,19 +932,32 @@ async function testContentXComVideoPinning() {
         ctx.titleForVideo(mainVideo));
 }
 
-async function testSpaNavRetainsTwimgMasters() {
-  console.log('background.js: ODM_MEDIA_SPA_NAV retains twimg masters/GIFs while clearing variants and other hosts');
+async function testSpaNavUniversalRetention() {
+  console.log('background.js: ODM_MEDIA_SPA_NAV retains masters/MPDs/videos site-agnostically with prevNav=true');
   const twMaster = 'https://video.twimg.com/amplify_video/2125693140023857153/pl/master.m3u8?tag=29';
   const twVariant = 'https://video.twimg.com/amplify_video/2125693140023857153/pl/avc1/720x808/var.m3u8';
   const twGif = 'https://video.twimg.com/tweet_video/HYzXAWwWoAAC4mK.mp4';
-  const otherHls = 'https://cdn.example.com/other/master.m3u8';
+  const genericHls = 'https://manifest.example.com/v1/master.m3u8';
+  const genericMpd = 'https://cdn.example.com/vod/clip9/stream.mpd';
 
   const env = makeBackgroundEnv({
     fetch: async (url) => {
-      if (url === twMaster || url === otherHls) {
+      if (url === twMaster) {
         return {
           ok: true, status: 200,
           text: async () => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=720x808\navc1/720x808/var.m3u8\n'
+        };
+      }
+      if (url === genericHls) {
+        return {
+          ok: true, status: 200,
+          text: async () => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\nhttps://media.edge.net/clip77/1080p/index.m3u8\n'
+        };
+      }
+      if (url === genericMpd) {
+        return {
+          ok: true, status: 200,
+          text: async () => '<MPD type="static"><BaseURL>https://seg.example.net/clip9/</BaseURL><Period><AdaptationSet mimeType="video/mp4"><Representation width="1280" height="720"/></AdaptationSet></Period></MPD>'
         };
       }
       if (url === twVariant) {
@@ -963,8 +976,10 @@ async function testSpaNavRetainsTwimgMasters() {
   emit(twMaster, 'application/vnd.apple.mpegurl');
   emit(twVariant, 'application/vnd.apple.mpegurl');
   emit(twGif, 'video/mp4');
-  emit(otherHls, 'application/vnd.apple.mpegurl');
-  await sleep(50);
+  emit(genericHls, 'application/vnd.apple.mpegurl');
+  emit(genericMpd, 'application/dash+xml');
+  emit('https://rr1---sn-abc.googlevideo.com/videoplayback?id=yt1', 'video/mp4');
+  await sleep(60);
 
   await new Promise(resolve => {
     env.listeners.message[0](
@@ -975,17 +990,262 @@ async function testSpaNavRetainsTwimgMasters() {
   });
 
   const after = await env.ctx.getTabMedia(77);
-  const urls = after.map(i => i.url);
-  check('twMaster survives SPA navigation so X.com reused players do not stick on Searching',
-        urls.includes(twMaster), JSON.stringify(urls));
+  const byUrl = new Map(after.map(i => [i.url, i]));
+  check('twMaster survives SPA navigation flagged prevNav=true',
+        byUrl.has(twMaster) && byUrl.get(twMaster).prevNav === true, JSON.stringify([...byUrl.keys()]));
+  check('generic cross-origin HLS master survives SPA nav with refDirs populated',
+        byUrl.has(genericHls) && byUrl.get(genericHls).prevNav === true &&
+        Array.isArray(byUrl.get(genericHls).refDirs) &&
+        byUrl.get(genericHls).refDirs.includes('https://media.edge.net/clip77/1080p/'),
+        JSON.stringify(byUrl.get(genericHls)));
+  check('generic MPD survives SPA nav with BaseURL refDirs populated',
+        byUrl.has(genericMpd) && byUrl.get(genericMpd).prevNav === true &&
+        Array.isArray(byUrl.get(genericMpd).refDirs) &&
+        byUrl.get(genericMpd).refDirs.includes('https://seg.example.net/clip9/'),
+        JSON.stringify(byUrl.get(genericMpd)));
   check('twGif survives SPA navigation',
-        urls.includes(twGif), JSON.stringify(urls));
-  check('twVariant non-master playlist is dropped on SPA navigation',
-        !urls.includes(twVariant), JSON.stringify(urls));
-  check('non-twimg stream is cleared on SPA navigation',
-        !urls.includes(otherHls), JSON.stringify(urls));
+        byUrl.has(twGif) && byUrl.get(twGif).prevNav === true);
+  check('non-master HLS variant is dropped on SPA navigation',
+        !byUrl.has(twVariant));
+  check('YouTube synthetic entry is cleared on SPA navigation',
+        !after.some(i => i.kind === 'youtube'));
+
+  // Re-observing genericHls after SPA nav clears its prevNav flag.
+  emit(genericHls, 'application/vnd.apple.mpegurl');
+  await sleep(20);
+  const refreshed = (await env.ctx.getTabMedia(77)).find(i => i.url === genericHls);
+  check('re-fetched stream clears prevNav flag', refreshed && !refreshed.prevNav);
 
   env.ctx.clearTabMedia(77, true);
+}
+
+async function testUniversalMseProbeAndCorrelation() {
+  console.log('mse_probe.js + content.js: site-agnostic XHR/fetch MSE binding and CDN correlation');
+
+  // --- Part A: mse_probe.js XHR + fetch on an arbitrary non-Meta site ---
+  const posted = [];
+  class FakeSourceBuffer { appendBuffer() {} }
+  class FakeMediaSource { addSourceBuffer() { return new FakeSourceBuffer(); } }
+  class FakeXHR {
+    constructor() {
+      this._listeners = {};
+      this.responseType = '';
+      this.response = null;
+      this.responseURL = '';
+      this._ct = '';
+    }
+    open(method, url) { this._url = url; this.responseURL = url; }
+    addEventListener(ev, fn) { (this._listeners[ev] = this._listeners[ev] || []).push(fn); }
+    getResponseHeader(name) { return name.toLowerCase() === 'content-type' ? this._ct : ''; }
+    _fireLoad(ab, ct) {
+      this.responseType = 'arraybuffer';
+      this.response = ab;
+      this._ct = ct || '';
+      for (const fn of (this._listeners.load || [])) fn.call(this);
+    }
+  }
+  class FakeResp {
+    constructor(ab, ct) {
+      this._ab = ab;
+      this.headers = { get: (k) => k.toLowerCase() === 'content-type' ? ct : '' };
+    }
+    async arrayBuffer() { return this._ab; }
+  }
+
+  let seq = 0;
+  let nextFetchResp = null;
+  const win = {
+    location: { origin: 'https://news.example.org', href: 'https://news.example.org/watch' },
+    fetch: async () => nextFetchResp,
+    addEventListener: () => {},
+    postMessage: (d) => posted.push(d)
+  };
+  const FakeURL = function (s, base) {
+    const u = new URL(s, base);
+    this.href = u.href;
+  };
+  FakeURL.createObjectURL = () => 'blob:https://news.example.org/ms-' + (++seq);
+
+  const probeCtx = vm.createContext({
+    window: win,
+    location: win.location,
+    Response: FakeResp,
+    ReadableStream,
+    XMLHttpRequest: FakeXHR,
+    MediaSource: FakeMediaSource,
+    SourceBuffer: FakeSourceBuffer,
+    URL: FakeURL,
+    Uint8Array, ArrayBuffer, Map, WeakMap, Set, Math, String, Object, Promise, RegExp
+  });
+  vm.runInContext(MSE_CODE, probeCtx);
+
+  // 1. Non-media TypeScript .ts and manifest .m3u8 are ignored
+  nextFetchResp = new FakeResp(new Uint8Array(128).buffer, 'text/typescript');
+  const tsRes = await win.fetch('https://cdn.example.org/src/app.ts');
+  check('TypeScript .ts with text/typescript is NOT intercepted by mse_probe',
+        !Object.prototype.hasOwnProperty.call(tsRes, 'arrayBuffer'));
+  nextFetchResp = new FakeResp(new Uint8Array(128).buffer, 'application/vnd.apple.mpegurl');
+  const m3u8Res = await win.fetch('https://cdn.example.org/vod/master.m3u8');
+  check('HLS .m3u8 manifest is NOT intercepted by mse_probe',
+        !Object.prototype.hasOwnProperty.call(m3u8Res, 'arrayBuffer'));
+
+  // 2. XHR arraybuffer .m4s segment on arbitrary site binds to MediaSource blob
+  const ms = new FakeMediaSource();
+  const blobUrl = FakeURL.createObjectURL(ms);
+  const sb = ms.addSourceBuffer('video/mp4');
+  const segBuf = new Uint8Array(128);
+  for (let i = 0; i < 128; i++) segBuf[i] = (i * 7) & 255;
+  const xhr = new FakeXHR();
+  xhr.open('GET', 'https://cdn.news.org/vod/video42/720p/seg0.m4s');
+  xhr._fireLoad(segBuf.buffer, 'video/iso.segment');
+  sb.appendBuffer(new Uint8Array(segBuf.buffer, 0, 128));
+  check('universal XHR .m4s segment binds to MediaSource blob on arbitrary site',
+        posted.some(p => p.source === 'odm-mse' && p.blob === blobUrl &&
+                         p.url === 'https://cdn.news.org/vod/video42/720p/seg0.m4s'),
+        JSON.stringify(posted));
+
+  // --- Part B: content.js site-agnostic correlation + prevNav safety ---
+  const start = CONTENT_CODE.indexOf('  function mediaDir(');
+  const end = CONTENT_CODE.indexOf('  // An empty list is NOT a reason to vanish:');
+  const blobUrls = new Map();
+  let currentTabItems = [];
+  const cCtx = vm.createContext({
+    URL, Set, Map, Math, Date, String, Array, RegExp, isFinite, Infinity,
+    ShadowRoot: class {},
+    activeVideo: null,
+    blobAssets: new Map(),
+    blobUrls,
+    assetOfUrl: () => '',
+    canDownload: it => !!it && (it.kind === 'hls' || it.kind === 'dash' || it.kind === 'video'),
+    extOf: () => 'mp4',
+    document: { title: 'News Feed' },
+    chrome: { runtime: { sendMessage: async () => ({ items: currentTabItems }) } }
+  });
+  vm.runInContext(CONTENT_CODE.slice(start, end), cCtx);
+
+  const makeBlobVid = (blob) => ({
+    poster: '', currentSrc: blob, src: blob, readyState: 4, duration: 30,
+    attributes: [], parentElement: null, getRootNode: () => ({}), closest: () => null
+  });
+
+  // Scenario 1: Generic multi-video CDN (descendant match)
+  const v42 = 'https://cdn.news.org/vod/video42/master.m3u8';
+  const v99 = 'https://cdn.news.org/vod/video99/master.m3u8';
+  currentTabItems = [
+    { url: v42, kind: 'hls', ext: 'm3u8', master: true, size: 0, timeStamp: 100 },
+    { url: v99, kind: 'hls', ext: 'm3u8', master: true, size: 0, timeStamp: 200 }
+  ];
+  blobUrls.set('blob:https://news.example.org/v42', new Set(['https://cdn.news.org/vod/video42/720p/seg0.m4s']));
+  const r1 = await cCtx.queryMedia(makeBlobVid('blob:https://news.example.org/v42'));
+  check('universal MSE pins generic CDN video42 even when video99 arrived later',
+        r1.length === 1 && r1[0].url === v42, JSON.stringify(r1));
+
+  // Scenario 2: Sibling subdir CDN (/manifest/ vs /media/ under unique video id)
+  const cfA = 'https://cdn.stream.net/a8f92c1b0e3d/manifest/video.m3u8';
+  const cfB = 'https://cdn.stream.net/b1c2d3e4f5a6/manifest/video.m3u8';
+  currentTabItems = [
+    { url: cfA, kind: 'hls', ext: 'm3u8', master: true, size: 0, timeStamp: 100 },
+    { url: cfB, kind: 'hls', ext: 'm3u8', master: true, size: 0, timeStamp: 200 }
+  ];
+  blobUrls.set('blob:https://stream.example.org/cfA', new Set(['https://cdn.stream.net/a8f92c1b0e3d/media/seg0.m4s']));
+  const r2 = await cCtx.queryMedia(makeBlobVid('blob:https://stream.example.org/cfA'));
+  check('universal MSE pins sibling /manifest/ vs /media/ stream without site-specific rules',
+        r2.length === 1 && r2[0].url === cfA, JSON.stringify(r2));
+
+  // Scenario 3: Cross-origin CDN via enrichHls/enrichMpd refDirs + prevNav reuse
+  const xoA = 'https://manifest.site.com/v1/a.m3u8';
+  const xoB = 'https://manifest.site.com/v1/b.m3u8';
+  currentTabItems = [
+    { url: xoA, kind: 'hls', ext: 'm3u8', master: true, prevNav: true,
+      refDirs: ['https://media.edge.net/clip77/1080p/'], size: 0, timeStamp: 100 },
+    { url: xoB, kind: 'hls', ext: 'm3u8', master: true, prevNav: true,
+      refDirs: ['https://media.edge.net/clip88/1080p/'], size: 0, timeStamp: 200 }
+  ];
+  blobUrls.set('blob:https://site.com/xoA', new Set(['https://media.edge.net/clip77/1080p/seg1.m4s']));
+  const r3 = await cCtx.queryMedia(makeBlobVid('blob:https://site.com/xoA'));
+  check('reused MSE player matches retained prevNav cross-origin manifest via refDirs',
+        r3.length === 1 && r3[0].url === xoA, JSON.stringify(r3));
+
+  // Scenario 4: Unbound video after SPA nav MUST NOT receive prevNav streams
+  const r4 = await cCtx.queryMedia(makeBlobVid('blob:https://site.com/unbound-new-page'));
+  check('unbound video after SPA nav ignores prevNav streams (no stale video leak)',
+        r4.length === 0, JSON.stringify(r4));
+
+  // Scenario 5: Flat shared directory disambiguated via refStems
+  const flatA = 'https://cdn.site.com/videos/clipA.m3u8';
+  const flatB = 'https://cdn.site.com/videos/clipB.m3u8';
+  currentTabItems = [
+    { url: flatA, kind: 'hls', ext: 'm3u8', master: true, refStems: ['clipA_720'], size: 0, timeStamp: 100 },
+    { url: flatB, kind: 'hls', ext: 'm3u8', master: true, refStems: ['clipB_720'], size: 0, timeStamp: 200 }
+  ];
+  blobUrls.set('blob:https://site.com/flatA', new Set(['https://cdn.site.com/videos/clipA_720.mp4']));
+  const r5 = await cCtx.queryMedia(makeBlobVid('blob:https://site.com/flatA'));
+  check('flat shared directory pins via refStems without cross-matching sibling',
+        r5.length === 1 && r5[0].url === flatA, JSON.stringify(r5));
+}
+
+async function testSilentMetaDashCarousel() {
+  console.log('background.js: silent/video-only Meta DASH clip (Instagram carousel) unlocks after settle delay');
+  const posted = [];
+  const efg = Buffer.from(JSON.stringify({
+    vencode_tag: 'ig-xpvds.carousel_item.igwww-C3.dash_r2evevp9-r1gen2vp9_q90',
+    xpv_asset_id: 18137676160682864,
+    duration_s: 1,
+    bitrate: 3136266
+  })).toString('base64');
+  const videoRung = `https://instagram.fayt2-3.fna.fbcdn.net/o1/v/t2/f2/m367/clip.mp4?efg=${encodeURIComponent(efg)}&bytestart=0&byteend=65535`;
+  const cleanVideo = `https://instagram.fayt2-3.fna.fbcdn.net/o1/v/t2/f2/m367/clip.mp4?efg=${encodeURIComponent(efg)}`;
+
+  const env = makeBackgroundEnv({
+    localStore: { odmToken: 'tok-silent' },
+    fetch: async (url, init) => {
+      if (url.endsWith('/ping')) return { ok: true, status: 200, json: async () => ({ token: 'tok-silent' }) };
+      if (url.endsWith('/add')) {
+        posted.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (init && init.method === 'HEAD' && url === cleanVideo) {
+        return { ok: true, status: 200, headers: { get: k => k.toLowerCase() === 'content-length' ? '705536' : null } };
+      }
+      return { ok: false, status: 404 };
+    }
+  });
+  await sleep(20);
+
+  env.listeners.headersReceived[0]({
+    tabId: 88, frameId: 0, method: 'GET', statusCode: 200, type: 'xmlhttprequest',
+    url: videoRung,
+    responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }, { name: 'Content-Length', value: '65536' }]
+  });
+  await sleep(30);
+
+  const before = (await env.ctx.getTabMedia(88)).find(i => i.asset === '18137676160682864');
+  check('video-only Meta DASH does not immediately mark videoOnly before audio settle window',
+        before && !before.paired && !before.videoOnly, JSON.stringify(before));
+
+  // Wait past META_SILENT_DELAY_MS (1200ms)
+  await sleep(1350);
+  const after = (await env.ctx.getTabMedia(88)).find(i => i.asset === '18137676160682864');
+  check('silent Meta DASH unlocks as videoOnly=true and measures size via HEAD',
+        after && after.videoOnly === true && after.size === 705536, JSON.stringify(after));
+
+  // Context menu path (no videoOnly flag) still refuses bare Meta DASH rung
+  const ctxOk = await env.ctx.handleMediaDownload(
+    { url: cleanVideo, kind: 'dash', ext: 'mp4', title: 'Carousel Clip' },
+    { url: 'https://www.instagram.com/p/DglSgGCiKhL/', tab: { url: 'https://www.instagram.com/p/DglSgGCiKhL/' } }
+  );
+  check('context menu without videoOnly still refuses bare Meta DASH rung', ctxOk === false);
+
+  // Panel path with videoOnly: true hands off as type="dash" for remuxing
+  const panelOk = await env.ctx.handleMediaDownload(
+    { url: cleanVideo, kind: 'dash', ext: 'mp4', videoOnly: true, title: 'Carousel Clip' },
+    { url: 'https://www.instagram.com/p/DglSgGCiKhL/', tab: { url: 'https://www.instagram.com/p/DglSgGCiKhL/' } }
+  );
+  check('confirmed videoOnly Meta DASH hands off with type="dash" and empty audioUrl',
+        panelOk === true && posted.length === 1 && posted[0].type === 'dash' && !posted[0].audioUrl,
+        JSON.stringify(posted));
+
+  env.ctx.clearTabMedia(88, true);
 }
 
 (async () => {
@@ -1001,7 +1261,9 @@ async function testSpaNavRetainsTwimgMasters() {
   await testExtensionAutoReloadOnNewerVersion();
   await testMpdEnrichmentAndHandoff();
   await testContentXComVideoPinning();
-  await testSpaNavRetainsTwimgMasters();
+  await testSpaNavUniversalRetention();
+  await testUniversalMseProbeAndCorrelation();
+  await testSilentMetaDashCarousel();
 
   console.log(`\n${failures ? 'FAILED' : 'ALL CHECKS PASSED'} (${failures} failing checks)`);
   process.exit(failures ? 1 : 0);

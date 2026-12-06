@@ -757,6 +757,11 @@ function addMedia(tabId, item) {
   if (prev) {
     prev.size = Math.max(prev.size || 0, item.size || 0);
     prev.timeStamp = item.timeStamp;
+    if (prev.prevNav) {
+      delete prev.prevNav;
+      updateBadge(tabId);
+      notifyTabMedia(tabId);
+    }
   } else {
     // A CMAF track file of an already-enriched master? Stamp it right away.
     if (item.kind === 'video' || item.kind === 'audio') {
@@ -814,6 +819,7 @@ function mergeMetaDashRung(dst, rungUrl) {
   // hand-off payload and the desktop app muxes the two.
   if (dst.videoUrl) dst.url = dst.videoUrl;
   dst.paired = !!(dst.videoUrl && dst.audioUrl);
+  if (dst.paired && dst.videoOnly) delete dst.videoOnly;
   return changed;
 }
 
@@ -848,22 +854,51 @@ function sizeOfRung(u) {
   return pending;
 }
 
+// Silent Instagram carousel clips / Live Photos stream ONLY a video rung and
+// never request an audio track. Wait briefly for a late audio rung before
+// marking the clip videoOnly so normal Reels (whose audio arrives within
+// ~100-300ms) still pair video + audio, while silent clips become downloadable.
+const META_SILENT_DELAY_MS = 1200;
+
 async function enrichMetaDash(tabId, item) {
-  if (!item.paired || item.sizing) return;
+  if (!item.paired && !item.videoOnly) {
+    if (item.videoUrl && !item.silentTimer) {
+      item.silentTimer = true;
+      setTimeout(() => {
+        item.silentTimer = false;
+        const m = mediaCache.get(tabId);
+        if (!m) return;
+        let live = null;
+        for (const it of m.values()) {
+          if (it === item || (item.asset && it.asset === item.asset)) { live = it; break; }
+        }
+        if (!live || live.paired || !live.videoUrl || live.audioUrl) return;
+        live.videoOnly = true;
+        persistTabMedia(tabId);
+        notifyTabMedia(tabId);
+        enrichMetaDash(tabId, live);
+      }, META_SILENT_DELAY_MS);
+    }
+    return;
+  }
+  if (item.sizing) return;
   item.sizing = true;
   const epoch = currentEpoch(tabId);
   try {
     for (;;) {
-      const pairKey = item.videoUrl + '|' + item.audioUrl;
-      const [v, a] = await Promise.all([sizeOfRung(item.videoUrl), sizeOfRung(item.audioUrl)]);
+      const pairKey = item.videoUrl + '|' + (item.audioUrl || '');
+      const [v, a] = await Promise.all([
+        sizeOfRung(item.videoUrl),
+        item.audioUrl ? sizeOfRung(item.audioUrl) : Promise.resolve(0)
+      ]);
       if (currentEpoch(tabId) !== epoch) break;
       if (v) {
         item.size = v + a;
         persistTabMedia(tabId);
         notifyTabMedia(tabId);
       }
-      // If a higher-bitrate rung arrived while HEAD was in flight, re-measure once.
-      if (pairKey === item.videoUrl + '|' + item.audioUrl) break;
+      // If a higher-bitrate rung or late audio arrived while HEAD was in flight, re-measure once.
+      if (pairKey === item.videoUrl + '|' + (item.audioUrl || '')) break;
     }
   } finally {
     item.sizing = false;
@@ -900,6 +935,18 @@ async function enrichHls(tabId, item) {
     const dir = urlDir(item.url);
     if (dir) dirs.add(dir);
     let bestBw = -1, bestH = 0;
+    const refDirs = new Set();
+    const refStems = new Set();
+    const addRef = (rawUri) => {
+      if (!rawUri) return;
+      const st = urlStem(rawUri);
+      if (st && refStems.size < 12) refStems.add(st);
+      try {
+        const abs = new URL(rawUri, item.url).href;
+        const d = urlDir(abs);
+        if (d && refDirs.size < 8) refDirs.add(d);
+      } catch (e) {}
+    };
     const lines = body.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const ln = lines[i].trim();
@@ -913,14 +960,22 @@ async function enrichHls(tabId, item) {
         for (let j = i + 1; j < lines.length; j++) {   // URI line follows
           const u = lines[j].trim();
           if (!u) continue;
-          if (u[0] !== '#') stems.set(urlStem(u), 'video');
+          if (u[0] !== '#') {
+            stems.set(urlStem(u), 'video');
+            addRef(u);
+          }
           break;
         }
       } else if (ln.startsWith('#EXT-X-MEDIA:') && ln.includes('TYPE=AUDIO')) {
         const mu = ln.match(/URI="([^"]+)"/);
-        if (mu) stems.set(urlStem(mu[1]), 'audio');
+        if (mu) {
+          stems.set(urlStem(mu[1]), 'audio');
+          addRef(mu[1]);
+        }
       }
     }
+    if (refDirs.size) item.refDirs = [...refDirs];
+    if (refStems.size) item.refStems = [...refStems];
     if (bestH) item.res = bestH + 'p';
     markTracks(tabId);
   }
@@ -971,6 +1026,26 @@ async function enrichMpd(tabId, item) {
       if (h > bestH) bestH = h;
     }
   }
+  const refDirs = new Set();
+  const addMpdRef = (raw) => {
+    if (!raw) return;
+    // Strip SegmentTemplate placeholders ($Number$, $Time$, etc.) to the
+    // static prefix before resolving the directory.
+    const staticPart = String(raw).trim().split('$')[0];
+    if (!staticPart) return;
+    try {
+      const abs = new URL(staticPart, item.url).href;
+      const d = staticPart.endsWith('/') ? abs.split('?')[0].split('#')[0] : urlDir(abs);
+      if (d && refDirs.size < 8) refDirs.add(d);
+    } catch (e) {}
+  };
+  const baseRe = /<\s*(?:[\w.-]+:)?BaseURL\b[^>]*>([^<]+)<\/\s*(?:[\w.-]+:)?BaseURL\s*>/gi;
+  let bm;
+  while ((bm = baseRe.exec(body)) !== null) addMpdRef(bm[1]);
+  const tplRe = /\b(?:media|initialization)\s*=\s*["']([^"']+)["']/gi;
+  while ((bm = tplRe.exec(body)) !== null) addMpdRef(bm[1]);
+  if (refDirs.size) item.refDirs = [...refDirs];
+
   if (bestH) item.res = bestH + 'p';
   persistTabMedia(tabId);
   notifyTabMedia(tabId);
@@ -1101,19 +1176,20 @@ function clearTabMedia(tabId, skipBadge) {
   if (!skipBadge) updateBadge(tabId);
 }
 
-// SPA navigations (history.pushState) usually move to a new video, so we clear
-// stale entries — EXCEPT X.com / Twitter's video.twimg.com masters and GIFs.
-// X.com reuses its already-loaded HLS player when clicking a tweet from /home
-// (or navigating back) without re-fetching the .m3u8; wiping them leaves the
-// tweet stuck on "Searching for stream…" forever. content.js pins every X.com
-// <video> strictly by its twimg media id, so keeping them cannot cross-match.
-function isRetainableTwimgItem(it) {
+// SPA navigations (history.pushState) move to a new route without a main_frame
+// load. Many modern SPAs (X.com, Instagram, Reddit, TikTok) reuse an already
+// buffered MSE player across feed <-> detail transitions without re-fetching
+// the manifest. Rather than wiping everything (which strands reused players on
+// "Searching for stream…"), retain downloadable masters/MPDs/paired DASH/videos
+// under a prevNav flag; content.js only surfaces prevNav entries when an
+// on-screen <video> proves ownership via MSE segment binding or URL/poster id.
+function isRetainableOnSpaNav(it) {
   if (!it || !it.url) return false;
-  let host = '';
-  try { host = new URL(it.url).hostname.toLowerCase(); } catch (e) { return false; }
-  if (host !== 'video.twimg.com' && !host.endsWith('.twimg.com')) return false;
+  if (it.kind === 'youtube' || it.kind === 'vimeo') return false;
   if (it.kind === 'hls') return it.master !== false;
-  return it.kind === 'video';
+  if (it.kind === 'dash') return !!(it.isMpd || it.asset);
+  if (it.kind === 'video') return !it.trackOf;
+  return false;
 }
 
 async function clearTabMediaOnSpaNav(tabId) {
@@ -1122,7 +1198,9 @@ async function clearTabMediaOnSpaNav(tabId) {
   const retained = [];
   if (existing) {
     for (const [k, it] of existing) {
-      if (isRetainableTwimgItem(it)) retained.push([k, it]);
+      if (isRetainableOnSpaNav(it)) {
+        retained.push([k, { ...it, prevNav: true, silentTimer: false, sizing: false }]);
+      }
     }
   }
   clearTabMedia(tabId);
@@ -1141,7 +1219,12 @@ chrome.tabs.onRemoved.addListener(tabId => {
 
 function updateBadge(tabId) {
   const m = mediaCache.get(tabId);
-  const n = m ? m.size : 0;
+  let n = 0;
+  if (m) {
+    for (const it of m.values()) {
+      if (!it.prevNav) n++;
+    }
+  }
   try {
     const p1 = chrome.action.setBadgeBackgroundColor({ tabId, color: '#6a5cff' });
     if (p1 && p1.catch) p1.catch(() => {});
@@ -1368,14 +1451,21 @@ async function handleMediaDownload(msg, sender) {
     payload.type = 'dash';
     payload.audioUrl = String(msg.audioUrl);
   } else if (fbDashInfo(url)) {
-    // A Meta DASH rung on its own is a silent, fragmented file — exactly the
-    // thing the sniffer stopped offering. Reachable via the context menu
-    // ("Download with ODM" on a video), which knows nothing about rung pairing,
-    // so refuse instead of handing over a broken download.
-    notify('ODM',
-           'This Instagram/Facebook video streams audio and video separately. ' +
-           'Use the "Download" button on the video.');
-    return false;
+    if (msg.videoOnly) {
+      // Confirmed silent / video-only Meta DASH clip (e.g. Instagram carousel
+      // video without audio): route through DashDownloader so libavformat
+      // remuxes the fragmented CMAF track into a clean playable .mp4.
+      payload.type = 'dash';
+    } else {
+      // A Meta DASH rung on its own is a silent, fragmented file — exactly the
+      // thing the sniffer stopped offering. Reachable via the context menu
+      // ("Download with ODM" on a video), which knows nothing about rung pairing,
+      // so refuse instead of handing over a broken download.
+      notify('ODM',
+             'This Instagram/Facebook video streams audio and video separately. ' +
+             'Use the "Download" button on the video.');
+      return false;
+    }
   } else if (kind === 'dash') {
     // Generic MPEG-DASH .mpd manifest: native .mpd engine with yt-dlp fallback.
     payload.type = 'mpd';

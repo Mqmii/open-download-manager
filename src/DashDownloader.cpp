@@ -136,10 +136,42 @@ void DashDownloader::Run(std::string video_url, std::string audio_url,
         if (on_complete_) on_complete_(res);
     };
 
-    // No audio rung? Then this is an ordinary single-file download.
+    // No audio rung (e.g. silent Instagram carousel clip or video-only MPD):
+    // fetch into a temp .vtrk file and remux through libavformat (+faststart)
+    // so fragmented CMAF video tracks become standard playable MP4 files.
     if (!have_audio) {
-        std::string err;
-        if (FetchTrack(video_url, output_path, id, ctx, 0, 0, vkey, &err)) {
+        const std::string vpath = output_path + ".vtrk";
+        const fs::path vfs = fs::u8path(vpath);
+        const uint64_t vid = HashKey(vkey.empty() ? video_url : vkey);
+        do {
+            std::string err;
+            if (!TrackDone(vfs, vid)) {
+                if (!FetchTrack(video_url, vpath, id, ctx, 0, 0, vkey, &err)) {
+                    res.error_message = err;
+                    break;
+                }
+                WriteTrackId(vfs, vid);
+            }
+            if (cancelled_.load()) break;
+
+            std::string mux_err;
+            if (!MuxAvTracks(vpath, "", output_path, &mux_err)) {
+                std::error_code rec;
+                fs::remove(fs::u8path(output_path), rec);
+                fs::rename(vfs, fs::u8path(output_path), rec);
+                if (rec) {
+                    res.error_message = "Mux failed: " + mux_err;
+                    break;
+                }
+            } else {
+                std::error_code ec;
+                fs::remove(vfs, ec);
+            }
+            {
+                std::error_code ec;
+                fs::remove(TrackIdPath(vfs), ec);
+            }
+
             std::error_code ec;
             const auto out_size = fs::file_size(fs::u8path(output_path), ec);
             if (!ec) {
@@ -147,9 +179,7 @@ void DashDownloader::Run(std::string video_url, std::string audio_url,
                 res.downloaded_bytes = res.total_bytes;
             }
             res.status = DownloadStatus::Completed;
-        } else {
-            res.error_message = err;
-        }
+        } while (false);
         finish();
         return;
     }

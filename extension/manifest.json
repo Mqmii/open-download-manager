@@ -23,8 +23,12 @@
   "content_scripts": [
     {
       "matches": [
-        "https://*.instagram.com/*",
-        "https://*.facebook.com/*"
+        "http://*/*",
+        "https://*/*"
+      ],
+      "exclude_matches": [
+        "*://*.youtube.com/*",
+        "*://youtu.be/*"
       ],
       "js": [
         "mse_probe.js"
