@@ -835,6 +835,103 @@ async function testMpdEnrichmentAndHandoff() {
   env.ctx.clearTabMedia(55, true);
 }
 
+async function testContentXComVideoPinning() {
+  console.log('content.js: X.com/Twitter videos pin to their own twimg stream by poster id');
+  const start = CONTENT_CODE.indexOf('  function mediaDir(');
+  const end = CONTENT_CODE.indexOf('  // An empty list is NOT a reason to vanish:');
+  check('queryMedia helpers exist in content.js', start > 0 && end > start);
+
+  const mainUrl = 'https://video.twimg.com/amplify_video/2129221870389989376/pl/main.m3u8?tag=29';
+  const replyUrl = 'https://video.twimg.com/amplify_video/2129341266882125824/pl/reply.m3u8?tag=29';
+  const replyVariant = 'https://video.twimg.com/amplify_video/2129341266882125824/pl/avc1/720x1280/var.m3u8';
+  const tabItems = [
+    { url: mainUrl, kind: 'hls', ext: 'm3u8', master: true, res: '720p', size: 0, timeStamp: 1000 },
+    // Reply video preloaded AFTER main video (newer timeStamp — previously won the sort).
+    { url: replyUrl, kind: 'hls', ext: 'm3u8', master: true, res: '720p', size: 0, timeStamp: 2000 },
+    { url: replyVariant, kind: 'hls', ext: 'm3u8', master: false, size: 0, timeStamp: 2050 }
+  ];
+
+  const ctx = vm.createContext({
+    URL, Set, Map, Math, Date, String, Array, RegExp, isFinite,
+    ShadowRoot: class {},
+    activeVideo: null,
+    blobAssets: new Map(),
+    canDownload: it => !!it && it.kind === 'hls',
+    extOf: () => 'mp4',
+    document: { title: 'Home / X' },
+    chrome: {
+      runtime: {
+        sendMessage: async () => ({ items: tabItems })
+      }
+    }
+  });
+  vm.runInContext(CONTENT_CODE.slice(start, end), ctx);
+
+  const makeTweetVideo = (poster, handle, text) => ({
+    poster,
+    currentSrc: 'blob:https://x.com/fake-blob',
+    src: 'blob:https://x.com/fake-blob',
+    readyState: 4,
+    duration: 38.3,
+    attributes: [],
+    parentElement: null,
+    getRootNode: () => ({}),
+    closest: (sel) => {
+      if (sel === 'article') {
+        return {
+          querySelector: (q) => {
+            if (q === '[data-testid="tweetText"]') return { innerText: text };
+            if (q === '[data-testid="User-Name"]') return { innerText: 'User\n' + handle };
+            return null;
+          }
+        };
+      }
+      return null;
+    }
+  });
+
+  const mainVideo = makeTweetVideo(
+    'https://pbs.twimg.com/amplify_video_thumb/2129221870389989376/img/Ml_HITXh_Y8v10No.jpg',
+    '@viggib0i',
+    '"What happened to your pirate token grind?"'
+  );
+  const replyVideo = makeTweetVideo(
+    'https://pbs.twimg.com/amplify_video_thumb/2129341266882125824/img/UMvB-xRWwXxqoR1J.jpg',
+    '@TonyWaynestark',
+    ''
+  );
+  const unloadedVideo = makeTweetVideo(
+    'https://pbs.twimg.com/amplify_video_thumb/9999999999999999999/img/NotLoaded.jpg',
+    '@someone',
+    'Not loaded yet'
+  );
+
+  const mainPicked = await ctx.queryMedia(mainVideo);
+  check('hovering main tweet video returns ONLY main video HLS (not newer reply video)',
+        mainPicked.length === 1 && mainPicked[0].url === mainUrl,
+        JSON.stringify(mainPicked));
+
+  const replyPicked = await ctx.queryMedia(replyVideo);
+  check('hovering reply video returns ONLY reply video HLS master',
+        replyPicked.length === 1 && replyPicked[0].url === replyUrl,
+        JSON.stringify(replyPicked));
+
+  const unloadedPicked = await ctx.queryMedia(unloadedVideo);
+  check('unloaded X.com video returns empty list instead of another tweet video',
+        unloadedPicked.length === 0,
+        JSON.stringify(unloadedPicked));
+
+  check('ext_tw_video thumb and playlist share the same twimg key',
+        ctx.twimgVideoKey('https://pbs.twimg.com/ext_tw_video_thumb/123456789/pu/img/abc.jpg') ===
+        ctx.twimgVideoKey('https://video.twimg.com/ext_tw_video/123456789/pu/pl/xyz.m3u8'));
+  check('tweet_video GIF thumb and mp4 share the same twimg key',
+        ctx.twimgVideoKey('https://pbs.twimg.com/tweet_video_thumb/GR8abc123.jpg') ===
+        ctx.twimgVideoKey('https://video.twimg.com/tweet_video/GR8abc123.mp4'));
+  check('titleForVideo extracts tweet handle + text instead of "Home / X"',
+        ctx.titleForVideo(mainVideo) === '@viggib0i - "What happened to your pirate token grind?"',
+        ctx.titleForVideo(mainVideo));
+}
+
 (async () => {
   await testColdStartDownloadAndErase();
   await testWakeupMenusAndAlarm();
@@ -847,6 +944,7 @@ async function testMpdEnrichmentAndHandoff() {
   await testContentModalVideoHitTest();
   await testExtensionAutoReloadOnNewerVersion();
   await testMpdEnrichmentAndHandoff();
+  await testContentXComVideoPinning();
 
   console.log(`\n${failures ? 'FAILED' : 'ALL CHECKS PASSED'} (${failures} failing checks)`);
   process.exit(failures ? 1 : 0);

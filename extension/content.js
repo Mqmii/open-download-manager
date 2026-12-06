@@ -680,6 +680,65 @@
     return dirs;
   }
 
+  // X.com / Twitter serves every video from video.twimg.com and its poster from
+  // pbs.twimg.com using the SAME media type + id:
+  //   pbs.twimg.com/amplify_video_thumb/<id>/img/...  <-> video.twimg.com/amplify_video/<id>/pl/...m3u8
+  //   pbs.twimg.com/ext_tw_video_thumb/<id>/pu/img/... <-> video.twimg.com/ext_tw_video/<id>/pu/pl/...m3u8
+  //   pbs.twimg.com/tweet_video_thumb/<key>.jpg       <-> video.twimg.com/tweet_video/<key>.mp4
+  // Normalising both to "<type>:<id>" pins each <video> on a feed or reply
+  // thread to its own stream instead of whichever preloaded video arrived last.
+  function twimgVideoKey(u) {
+    if (!u || typeof u !== 'string') return '';
+    let x;
+    try { x = new URL(u); } catch (e) { return ''; }
+    if (!/(?:^|\.)twimg\.com$/i.test(x.hostname)) return '';
+    const m = x.pathname.match(/^\/(amplify_video|ext_tw_video)(?:_thumb)?\/(\d+)(?:\/|$)/i);
+    if (m) return m[1].toLowerCase() + ':' + m[2];
+    const gif = x.pathname.match(/^\/tweet_video(?:_thumb)?\/([^/.]+)/i);
+    if (gif) return 'tweet_video:' + gif[1];
+    return '';
+  }
+
+  function videoTwimgKeys(video) {
+    const keys = new Set();
+    if (!video) return keys;
+    const add = u => { const k = twimgVideoKey(u); if (k) keys.add(k); };
+    add(video.poster || '');
+    add(video.currentSrc || '');
+    add(video.src || '');
+    // Fallback: X sometimes renders the thumbnail on a sibling <img> inside the
+    // single-video player wrapper before poster is set. Stay inside videoPlayer
+    // (never the whole <article>) so quoted-tweet videos cannot collide.
+    if (!keys.size && typeof video.closest === 'function') {
+      const player = video.closest('[data-testid="videoPlayer"], [data-testid="videoComponent"]');
+      if (player && typeof player.querySelectorAll === 'function') {
+        for (const img of player.querySelectorAll('img[src]')) {
+          add(img.getAttribute('src') || img.src || '');
+        }
+      }
+    }
+    return keys;
+  }
+
+  function titleForVideo(video) {
+    if (video && videoTwimgKeys(video).size && typeof video.closest === 'function') {
+      const article = video.closest('article');
+      if (article && typeof article.querySelector === 'function') {
+        const textEl = article.querySelector('[data-testid="tweetText"]');
+        const rawText = textEl ? String(textEl.innerText || textEl.textContent || '') : '';
+        const text = rawText.replace(/\s+/g, ' ').trim().slice(0, 80);
+        const userEl = article.querySelector('[data-testid="User-Name"]');
+        const userRaw = userEl ? String(userEl.innerText || userEl.textContent || '') : '';
+        const handleMatch = userRaw.match(/@[A-Za-z0-9_]+/);
+        const handle = handleMatch ? handleMatch[0] : '';
+        if (handle && text) return handle + ' - ' + text;
+        if (text) return text;
+        if (handle) return handle + ' video';
+      }
+    }
+    return document.title || '';
+  }
+
   async function queryMedia(targetVideo) {
     const vid = targetVideo || activeVideo;
     let items = [];
@@ -699,6 +758,16 @@
       // they are never what this filter is meant to reject.
       items = items.filter(i => i.kind === 'youtube' || i.kind === 'vimeo' ||
                                 dirs.has(mediaDir(i.url)));
+    }
+
+    // Pin to the hovered X.com / Twitter video by its twimg media id so a
+    // reply or preloaded home-feed video can never hijack the download pill.
+    const twKeys = vid ? videoTwimgKeys(vid) : new Set();
+    if (twKeys.size && items.length) {
+      items = items.filter(i => {
+        const k = twimgVideoKey(i.url);
+        return k && twKeys.has(k);
+      });
     }
 
     if (!items.length && vid) {
@@ -881,7 +950,7 @@
         audioUrl: it.audioUrl || '',   // paired DASH: muxed in by the app
         ext: it.ext,
         kind: it.kind,
-        title: document.title || '',
+        title: titleForVideo(activeVideo),
         // Read here, at click time, and never in the worker: YouTube is a
         // single-page app, so the URL the background remembers for this frame
         // can still be the page the user arrived from — which is how a watch
