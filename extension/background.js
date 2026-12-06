@@ -1101,6 +1101,39 @@ function clearTabMedia(tabId, skipBadge) {
   if (!skipBadge) updateBadge(tabId);
 }
 
+// SPA navigations (history.pushState) usually move to a new video, so we clear
+// stale entries — EXCEPT X.com / Twitter's video.twimg.com masters and GIFs.
+// X.com reuses its already-loaded HLS player when clicking a tweet from /home
+// (or navigating back) without re-fetching the .m3u8; wiping them leaves the
+// tweet stuck on "Searching for stream…" forever. content.js pins every X.com
+// <video> strictly by its twimg media id, so keeping them cannot cross-match.
+function isRetainableTwimgItem(it) {
+  if (!it || !it.url) return false;
+  let host = '';
+  try { host = new URL(it.url).hostname.toLowerCase(); } catch (e) { return false; }
+  if (host !== 'video.twimg.com' && !host.endsWith('.twimg.com')) return false;
+  if (it.kind === 'hls') return it.master !== false;
+  return it.kind === 'video';
+}
+
+async function clearTabMediaOnSpaNav(tabId) {
+  await hydrateTabMedia(tabId);
+  const existing = mediaCache.get(tabId);
+  const retained = [];
+  if (existing) {
+    for (const [k, it] of existing) {
+      if (isRetainableTwimgItem(it)) retained.push([k, it]);
+    }
+  }
+  clearTabMedia(tabId);
+  if (retained.length) {
+    const m = new Map(retained.slice(-MAX_MEDIA_PER_TAB));
+    mediaCache.set(tabId, m);
+    persistTabMedia(tabId);
+    updateBadge(tabId);
+  }
+}
+
 chrome.tabs.onRemoved.addListener(tabId => {
   clearTabMedia(tabId, true);
   hydratedTabs.delete(tabId);
@@ -1197,10 +1230,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return undefined;
 
   // SPA navigation (no main_frame request): the top-frame content script
-  // saw location.href change — everything sniffed so far is stale.
+  // saw location.href change — clear stale entries while retaining ID-keyed
+  // twimg streams reused across X.com SPA transitions.
   if (msg.t === 'ODM_MEDIA_SPA_NAV') {
     const tabId = sender.tab && sender.tab.id;
-    if (tabId != null && sender.frameId === 0) clearTabMedia(tabId);
+    if (tabId != null && sender.frameId === 0) {
+      clearTabMediaOnSpaNav(tabId).then(() => sendResponse({ ok: true }));
+      return true;
+    }
     sendResponse({ ok: true });
     return undefined;
   }

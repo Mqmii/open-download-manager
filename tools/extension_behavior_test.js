@@ -932,6 +932,62 @@ async function testContentXComVideoPinning() {
         ctx.titleForVideo(mainVideo));
 }
 
+async function testSpaNavRetainsTwimgMasters() {
+  console.log('background.js: ODM_MEDIA_SPA_NAV retains twimg masters/GIFs while clearing variants and other hosts');
+  const twMaster = 'https://video.twimg.com/amplify_video/2125693140023857153/pl/master.m3u8?tag=29';
+  const twVariant = 'https://video.twimg.com/amplify_video/2125693140023857153/pl/avc1/720x808/var.m3u8';
+  const twGif = 'https://video.twimg.com/tweet_video/HYzXAWwWoAAC4mK.mp4';
+  const otherHls = 'https://cdn.example.com/other/master.m3u8';
+
+  const env = makeBackgroundEnv({
+    fetch: async (url) => {
+      if (url === twMaster || url === otherHls) {
+        return {
+          ok: true, status: 200,
+          text: async () => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=720x808\navc1/720x808/var.m3u8\n'
+        };
+      }
+      if (url === twVariant) {
+        return { ok: true, status: 200, text: async () => '#EXTM3U\n#EXTINF:3.0,\nseg0.m4s\n' };
+      }
+      return { ok: false, status: 404 };
+    }
+  });
+  await sleep(20);
+
+  const emit = (url, mime) => env.listeners.headersReceived[0]({
+    tabId: 77, frameId: 0, method: 'GET', statusCode: 200, type: 'xmlhttprequest',
+    url, responseHeaders: [{ name: 'Content-Type', value: mime }]
+  });
+
+  emit(twMaster, 'application/vnd.apple.mpegurl');
+  emit(twVariant, 'application/vnd.apple.mpegurl');
+  emit(twGif, 'video/mp4');
+  emit(otherHls, 'application/vnd.apple.mpegurl');
+  await sleep(50);
+
+  await new Promise(resolve => {
+    env.listeners.message[0](
+      { t: 'ODM_MEDIA_SPA_NAV' },
+      { tab: { id: 77 }, frameId: 0 },
+      resolve
+    );
+  });
+
+  const after = await env.ctx.getTabMedia(77);
+  const urls = after.map(i => i.url);
+  check('twMaster survives SPA navigation so X.com reused players do not stick on Searching',
+        urls.includes(twMaster), JSON.stringify(urls));
+  check('twGif survives SPA navigation',
+        urls.includes(twGif), JSON.stringify(urls));
+  check('twVariant non-master playlist is dropped on SPA navigation',
+        !urls.includes(twVariant), JSON.stringify(urls));
+  check('non-twimg stream is cleared on SPA navigation',
+        !urls.includes(otherHls), JSON.stringify(urls));
+
+  env.ctx.clearTabMedia(77, true);
+}
+
 (async () => {
   await testColdStartDownloadAndErase();
   await testWakeupMenusAndAlarm();
@@ -945,6 +1001,7 @@ async function testContentXComVideoPinning() {
   await testExtensionAutoReloadOnNewerVersion();
   await testMpdEnrichmentAndHandoff();
   await testContentXComVideoPinning();
+  await testSpaNavRetainsTwimgMasters();
 
   console.log(`\n${failures ? 'FAILED' : 'ALL CHECKS PASSED'} (${failures} failing checks)`);
   process.exit(failures ? 1 : 0);
