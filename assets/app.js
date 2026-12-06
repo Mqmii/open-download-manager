@@ -4472,7 +4472,7 @@ window.UI = {
   },
 
   // 2. Complete Event — routed to the exact row by id.
-  onComplete(id, kind, filePath, errorMsg) {
+  onComplete(id, kind, filePath, errorMsg, finalSize, finalBytes) {
     // Route by id ONLY. The old fallback ("first row that is downloading")
     // could mark an unrelated row finished and overwrite its path when an
     // event arrived without a usable id.
@@ -4494,6 +4494,11 @@ window.UI = {
         dl.timeLeft = '0s';
         dl.speed = '';
         dl._retryCount = 0; // success resets retry backoff
+        if (finalSize) {
+          dl.size = finalSize;
+          dl.total = finalSize;
+          dl.downloaded = finalSize;
+        }
         if (filePath) {
           dl.path = filePath;
           // Strip out folder path to keep filename

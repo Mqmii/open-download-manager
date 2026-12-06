@@ -3545,13 +3545,28 @@ void ODMApp::OnProgress(const ProgressInfo& info) {
 }
 
 void ODMApp::OnComplete(const DownloadResult& result) {
+    // Authoritative final size on disk so fast downloads (which finish before
+    // a throttled progress tick) and HLS/muxed outputs (whose total_bytes is
+    // unknown upfront) never settle at "0 B" or "?".
+    double final_bytes = 0;
+    if (result.status == DownloadStatus::Completed && !result.file_path.empty()) {
+        std::error_code ec;
+        auto sz = fs::file_size(fs::u8path(result.file_path), ec);
+        if (!ec) final_bytes = static_cast<double>(sz);
+    }
+    if (final_bytes <= 0) {
+        final_bytes = result.total_bytes > 0 ? result.total_bytes : result.downloaded_bytes;
+    }
+
     std::ostringstream js;
     js << "UI.onComplete('"
        << EscapeJS(result.id) << "', '"
        << (result.status == DownloadStatus::Completed ? "ok" :
            result.status == DownloadStatus::Stopped   ? "stopped" : "error")
        << "', '" << EscapeJS(result.file_path) << "', '"
-       << EscapeJS(result.error_message) << "');";
+       << EscapeJS(result.error_message) << "', '"
+       << EscapeJS(final_bytes > 0 ? HumanSize(final_bytes) : std::string("")) << "', "
+       << static_cast<unsigned long long>(final_bytes > 0 ? final_bytes : 0) << ");";
     PostJS(js.str());
 
     // Disk usage changed after a download finished/stopped, refresh the widget.
