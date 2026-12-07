@@ -26,9 +26,19 @@ namespace ytdlp {
 /// user installs nothing.
 ///
 
-/// Absolute path of the bundled yt-dlp.exe, or "" when it is not there.
-/// Looked up next to ODM.exe first, then in a bin/ subfolder.
+/// Absolute path of the yt-dlp.exe to run, or "" when it is not there.
+/// Looked up next to ODM.exe first, then in a bin/ subfolder. When the install
+/// directory is read-only (e.g. C:\Program Files), stages a writable copy under
+/// %LOCALAPPDATA%\OpenDownloadManager\ so self-updates succeed without UAC.
 std::string ExecutablePath();
+
+/// Pure staging helper used by ExecutablePath() and unit tests: returns
+/// `bundled_path` when `bundled_dir_writable` is true, or mirrors it into
+/// `user_data_dir/yt-dlp.exe` (only when missing or bundled is newer) when
+/// the install directory is read-only.
+std::string ResolveWritableExecutable(const std::string& bundled_path,
+                                      const std::string& user_data_dir,
+                                      bool bundled_dir_writable);
 
 inline bool Available() { return !ExecutablePath().empty(); }
 

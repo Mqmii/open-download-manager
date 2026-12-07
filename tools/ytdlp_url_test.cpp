@@ -14,14 +14,19 @@
 //
 // Wired into ctest as `ytdlp_url`.
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "YtDlp.h"
 
+namespace fs = std::filesystem;
 using odm::ytdlp::HasVideoId;
 using odm::ytdlp::IsSupportedUrl;
 using odm::ytdlp::NormalizePageUrl;
+using odm::ytdlp::ResolveWritableExecutable;
 
 static int failures = 0;
 
@@ -107,6 +112,73 @@ int main() {
     CheckEq("a plain media URL",
             NormalizePageUrl("https://cdn.example.com/movie.mp4"),
             "https://cdn.example.com/movie.mp4");
+
+    std::printf("read-only install dirs stage yt-dlp into writable user data\n");
+    {
+        const fs::path root = fs::temp_directory_path() / "odm_ytdlp_stage_test";
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        const fs::path bundled_dir = root / "program_files";
+        const fs::path user_dir    = root / "local_appdata";
+        fs::create_directories(bundled_dir, ec);
+
+        const fs::path bundled = bundled_dir / "yt-dlp.exe";
+        {
+            std::ofstream f(bundled, std::ios::binary | std::ios::trunc);
+            f << "bundled-v1";
+        }
+
+        // 1) Writable install dir uses bundled path directly without copying.
+        CheckEq("writable dir uses bundled copy in place",
+                ResolveWritableExecutable(bundled.u8string(), user_dir.u8string(), true),
+                bundled.u8string());
+        Check("writable dir does not create staged copy",
+              !fs::exists(user_dir / "yt-dlp.exe", ec));
+
+        // 2) Read-only install dir copies bundled binary into user_dir.
+        const std::string staged_path =
+            ResolveWritableExecutable(bundled.u8string(), user_dir.u8string(), false);
+        const fs::path expected_staged = user_dir / "yt-dlp.exe";
+        CheckEq("read-only dir stages into user data dir",
+                staged_path, expected_staged.u8string());
+        {
+            std::ifstream f(expected_staged, std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(f)), {});
+            CheckEq("staged copy matches bundled v1", body, "bundled-v1");
+        }
+
+        // 3) A newer self-updated staged copy is NOT overwritten by older bundled copy.
+        {
+            std::ofstream f(expected_staged, std::ios::binary | std::ios::trunc);
+            f << "self-updated-v2";
+        }
+        const auto now = fs::file_time_type::clock::now();
+        fs::last_write_time(bundled, now - std::chrono::hours(24), ec);
+        fs::last_write_time(expected_staged, now, ec);
+        CheckEq("read-only dir keeps newer self-updated staged copy",
+                ResolveWritableExecutable(bundled.u8string(), user_dir.u8string(), false),
+                expected_staged.u8string());
+        {
+            std::ifstream f(expected_staged, std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(f)), {});
+            CheckEq("self-updated v2 preserved", body, "self-updated-v2");
+        }
+
+        // 4) A strictly newer bundled copy (after ODM upgrade) refreshes staged copy.
+        {
+            std::ofstream f(bundled, std::ios::binary | std::ios::trunc);
+            f << "bundled-v3";
+        }
+        fs::last_write_time(bundled, now + std::chrono::hours(24), ec);
+        ResolveWritableExecutable(bundled.u8string(), user_dir.u8string(), false);
+        {
+            std::ifstream f(expected_staged, std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(f)), {});
+            CheckEq("newer bundled v3 refreshes staged copy", body, "bundled-v3");
+        }
+
+        fs::remove_all(root, ec);
+    }
 
     std::printf("\n%s (%d failing checks)\n",
                 failures ? "FAILED" : "ALL CHECKS PASSED", failures);

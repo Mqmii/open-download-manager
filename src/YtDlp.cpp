@@ -156,6 +156,84 @@ bool LooksLikeVimeoId(const std::string& seg) {
 
 // --- executable lookup ------------------------------------------------------
 
+#if defined(_WIN32)
+namespace {
+
+bool CanWriteToDirectory(const fs::path& dir) {
+    const fs::path probe = dir / L".odm_write_probe";
+    HANDLE h = CreateFileW(
+        probe.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+std::string UserDataYtDlpDir() {
+    wchar_t buf[MAX_PATH * 2] = {0};
+    const DWORD n = GetEnvironmentVariableW(
+        L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
+    if (n == 0 || n >= std::size(buf)) return {};
+    return (fs::path(buf, buf + n) / L"OpenDownloadManager").u8string();
+}
+
+} // namespace
+#endif
+
+std::string ResolveWritableExecutable(const std::string& bundled_path,
+                                      const std::string& user_data_dir,
+                                      bool bundled_dir_writable) {
+    std::error_code ec;
+    const fs::path staged = user_data_dir.empty()
+                                ? fs::path()
+                                : (fs::u8path(user_data_dir) / "yt-dlp.exe");
+
+    if (bundled_path.empty()) {
+        if (!staged.empty() && fs::exists(staged, ec) && fs::is_regular_file(staged, ec)) {
+            return staged.u8string();
+        }
+        return {};
+    }
+
+    if (bundled_dir_writable || staged.empty()) {
+        return bundled_path;
+    }
+
+    const fs::path bundled = fs::u8path(bundled_path);
+    fs::create_directories(staged.parent_path(), ec);
+
+    bool need_copy = !fs::exists(staged, ec) || !fs::is_regular_file(staged, ec);
+    if (!need_copy) {
+        // Only overwrite the staged copy if the bundled binary is strictly newer
+        // (e.g. after an ODM upgrade) so we never clobber a newer self-updated
+        // yt-dlp.exe in %LOCALAPPDATA%.
+        const auto bundled_mtime = fs::last_write_time(bundled, ec);
+        const bool ok_b = !ec;
+        ec.clear();
+        const auto staged_mtime = fs::last_write_time(staged, ec);
+        const bool ok_s = !ec;
+        if (ok_b && ok_s && bundled_mtime > staged_mtime) {
+            need_copy = true;
+        }
+    }
+
+    if (need_copy) {
+        ec.clear();
+        fs::copy_file(bundled, staged, fs::copy_options::overwrite_existing, ec);
+    }
+
+    ec.clear();
+    if (fs::exists(staged, ec) && fs::is_regular_file(staged, ec)) {
+        return staged.u8string();
+    }
+    return bundled_path;
+}
+
 std::string ExecutablePath() {
 #if defined(_WIN32)
     static std::string cached;
@@ -163,16 +241,22 @@ std::string ExecutablePath() {
     if (probed) return cached;
     probed = true;
 
+    std::string bundled;
     const std::string dir = ExeDir();
-    if (dir.empty()) return cached;
     std::error_code ec;
-    for (const char* rel : {"yt-dlp.exe", "bin/yt-dlp.exe"}) {
-        fs::path p = fs::u8path(dir) / rel;
-        if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
-            cached = p.u8string();
-            break;
+    if (!dir.empty()) {
+        for (const char* rel : {"yt-dlp.exe", "bin/yt-dlp.exe"}) {
+            fs::path p = fs::u8path(dir) / rel;
+            if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
+                bundled = p.u8string();
+                break;
+            }
         }
     }
+
+    const bool writable = !bundled.empty() &&
+                          CanWriteToDirectory(fs::u8path(bundled).parent_path());
+    cached = ResolveWritableExecutable(bundled, UserDataYtDlpDir(), writable);
     return cached;
 #else
     return std::string();
