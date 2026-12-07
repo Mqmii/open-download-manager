@@ -326,10 +326,6 @@
       <span>Move / Rename</span>
     </div>
     <div class="menu-separator"></div>
-    <div class="menu-item" data-action="redownload">
-      <svg viewBox="0 0 24 24"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"></path></svg>
-      <span>Redownload</span>
-    </div>
     <div class="menu-item" data-action="resume">
       <svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
       <span>Resume Download</span>
@@ -338,9 +334,22 @@
       <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect></svg>
       <span>Stop Download</span>
     </div>
+    <div class="menu-item" data-action="redownload">
+      <svg viewBox="0 0 24 24"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"></path></svg>
+      <span>Redownload</span>
+    </div>
     <div class="menu-item" data-action="refresh-address">
       <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
       <span>Refresh Download Address</span>
+    </div>
+    <div class="menu-separator"></div>
+    <div class="menu-item" data-action="verify-checksum">
+      <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
+      <span>Verify Checksum</span>
+    </div>
+    <div class="menu-item" data-action="scan-virus">
+      <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><circle cx="12" cy="11" r="2.5"></circle><line x1="12" y1="7" x2="12" y2="8.5"></line><line x1="12" y1="13.5" x2="12" y2="15"></line></svg>
+      <span>Scan for Viruses</span>
     </div>
     <div class="menu-separator"></div>
     <div class="menu-item" data-action="add-queue">
@@ -357,17 +366,13 @@
     </div>
     <div class="menu-item" data-action="delete">
       <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-      <span>Delete From Queue</span>
+      <span>Remove from List</span>
     </div>
-    <div class="menu-item" data-action="delete-from-disk">
+    <div class="menu-item menu-item-danger" data-action="delete-from-disk">
       <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="4" y1="22" x2="20" y2="6"></line></svg>
       <span>Delete From Disk</span>
     </div>
     <div class="menu-separator"></div>
-    <div class="menu-item" data-action="verify-checksum">
-      <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
-      <span>Verify Checksum</span>
-    </div>
     <div class="menu-item" data-action="properties">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
       <span>Properties</span>
@@ -495,6 +500,16 @@
                 <div class="toggle-switch on" id="opt-sound-toggle" title="Play sound when download completes"><div class="toggle-knob"></div></div>
               </div>
             </div>
+            <div class="opt-divider"></div>
+            <div class="opt-row">
+              <div class="opt-row-info">
+                <span class="opt-row-title">Auto Virus Scan</span>
+                <span class="opt-row-desc">Automatically scan completed downloads with Windows Defender.</span>
+              </div>
+              <div class="opt-row-control">
+                <div class="toggle-switch on" id="opt-virus-scan-toggle" title="Scan completed downloads with Windows Defender"><div class="toggle-knob"></div></div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -596,6 +611,19 @@
             <span>Download</span>
           </div>
           <div class="opt-card" id="prop-download-card"></div>
+        </div>
+        <!-- Virus scan section -->
+        <div class="opt-section" id="prop-scan-section">
+          <div class="opt-section-header">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+            <span>Virus Scan</span>
+          </div>
+          <div class="opt-card">
+            <div id="prop-scan-card"></div>
+            <div class="prop-checksum-verify-row">
+              <button id="prop-scan-btn" class="modal-btn modal-btn-secondary" type="button">Scan Now</button>
+            </div>
+          </div>
         </div>
         <!-- Checksum verification section -->
         <div class="opt-section" id="prop-checksum-section">

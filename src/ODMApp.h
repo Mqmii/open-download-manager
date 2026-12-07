@@ -122,6 +122,10 @@ private:
     // is delivered asynchronously via UI.onChecksum(requestId, json).
     void JS_VerifyChecksum(const ultralight::JSObject& thisObj,
                            const ultralight::JSArgs& args);
+    // Scan a downloaded file with Windows Defender on a worker thread; the
+    // result is delivered asynchronously via UI.onVirusScan(requestId, json).
+    void JS_ScanFile(const ultralight::JSObject& thisObj,
+                     const ultralight::JSArgs& args);
     // Start a native Windows OLE drag-out of one or more finished files so
     // the user can drop them onto Explorer, browsers, chat apps, etc.
     // Schedules SHDoDragDrop on the next OnUpdate tick (never inside JS).

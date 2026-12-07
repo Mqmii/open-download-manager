@@ -66,6 +66,8 @@ add_app(${APP_NAME}
     src/TrackId.cpp
     src/Checksum.h
     src/Checksum.cpp
+    src/VirusScan.h
+    src/VirusScan.cpp
 )
 
 # Embed the application icon into the Windows executable's resource section.
@@ -300,6 +302,14 @@ if(ODM_BUILD_TESTS)
         target_link_libraries(checksum_test PRIVATE bcrypt)
     endif()
     add_test(NAME checksum COMMAND checksum_test)
+
+    # Asserts Windows Defender CLI output parsing (clean, threat, multiple
+    # threats, errors) and file-scanning edge cases (missing file, missing CLI).
+    add_executable(virus_scan_test
+        tools/virus_scan_test.cpp
+        src/VirusScan.cpp)
+    target_include_directories(virus_scan_test PRIVATE src)
+    add_test(NAME virus_scan COMMAND virus_scan_test)
 
     # Asserts MPEG-DASH .mpd manifest parsing (SegmentTemplate, SegmentTimeline,
     # SegmentList, BaseURL, DRM/live gates) and end-to-end loopback download.

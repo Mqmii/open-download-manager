@@ -6,6 +6,7 @@
 #include "ODMApp.h"
 
 #include "Checksum.h"
+#include "VirusScan.h"
 #include "UpdateCheck.h"
 #include "MpdParser.h"
 #include "YtDlp.h"
@@ -1630,6 +1631,8 @@ void ODMApp::OnDOMReady(ultralight::View* caller,
         BindJSCallbackWithRetval(&ODMApp::JS_GetPartInfo);
     global["VerifyChecksum"] =
         BindJSCallback(&ODMApp::JS_VerifyChecksum);
+    global["ScanFile"] =
+        BindJSCallback(&ODMApp::JS_ScanFile);
     global["StartFileDrag"] =
         BindJSCallbackWithRetval(&ODMApp::JS_StartFileDrag);
     global["ReadClipboardText"] =
@@ -3135,6 +3138,32 @@ void ODMApp::JS_VerifyChecksum(const ultralight::JSObject&,
 
         std::ostringstream js;
         js << "if (window.UI && UI.onChecksum) UI.onChecksum('"
+           << EscapeJS(req_id) << "', '" << EscapeJS(json.str()) << "');";
+        mail->PostJS(js.str());
+    }).detach();
+}
+
+void ODMApp::JS_ScanFile(const ultralight::JSObject&,
+                         const ultralight::JSArgs& args) {
+    auto arg_str = [&](size_t i) {
+        return args.size() > i && args[i].IsString() ? ToStdStr(args[i].ToString())
+                                                     : std::string();
+    };
+    const std::string file_path = arg_str(0);
+    const std::string req_id    = arg_str(1);
+    if (file_path.empty() || req_id.empty()) return;
+
+    std::thread([mail = mail_, file_path, req_id] {
+        const virusscan::Result r = virusscan::ScanFile(file_path);
+        std::ostringstream json;
+        json << "{\"status\":\"" << virusscan::StatusName(r.status) << "\""
+             << ",\"threat\":\"" << JsonEsc(r.threat) << "\""
+             << ",\"engine\":\"" << JsonEsc(r.engine) << "\""
+             << ",\"detail\":\"" << JsonEsc(r.detail) << "\""
+             << ",\"exitCode\":" << r.exit_code << "}";
+
+        std::ostringstream js;
+        js << "if (window.UI && UI.onVirusScan) UI.onVirusScan('"
            << EscapeJS(req_id) << "', '" << EscapeJS(json.str()) << "');";
         mail->PostJS(js.str());
     }).detach();

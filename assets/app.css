@@ -928,6 +928,38 @@ input[type="checkbox"]:checked::after {
   background-color: rgba(255, 255, 255, 0.06);
 }
 
+.scan-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.scan-badge.clean {
+  color: var(--green);
+  background-color: rgba(74, 222, 128, 0.1);
+}
+
+.scan-badge.threat {
+  color: var(--danger);
+  background-color: rgba(239, 68, 68, 0.15);
+}
+
+.scan-badge.scanning {
+  color: var(--text-secondary);
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.scan-badge.error {
+  color: #f59e0b;
+  background-color: rgba(245, 158, 11, 0.12);
+}
+
 /* Empty State Styling */
 .empty-row {
   background: none !important;
@@ -1040,8 +1072,8 @@ input[type="checkbox"]:checked::after {
   position: absolute;
   background-color: var(--bg-panel);
   border: 1px solid var(--border-color);
-  border-radius: 16px;
-  width: 190px;
+  border-radius: 14px;
+  min-width: 216px;
   /* Tight shadow: large blur radii are expensive to re-rasterize every time
      a menu item repaints on hover. */
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.5);
@@ -1052,20 +1084,22 @@ input[type="checkbox"]:checked::after {
 }
 
 .menu-item {
-  height: 40px;
+  height: 34px;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 14px;
-  border-radius: 10px;
+  gap: 10px;
+  padding: 0 12px;
+  border-radius: 8px;
   cursor: pointer;
   font-size: 12px;
   color: var(--text-primary);
+  white-space: nowrap;
 }
 
 .menu-item svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
   color: var(--text-strong);
   fill: none;
   stroke: currentColor;
@@ -1078,10 +1112,22 @@ input[type="checkbox"]:checked::after {
   background-color: var(--purple-translucent);
 }
 
+.menu-item.menu-item-danger {
+  color: var(--danger);
+}
+
+.menu-item.menu-item-danger svg {
+  color: var(--danger);
+}
+
+.menu-item.menu-item-danger:hover {
+  background-color: rgba(239, 68, 68, 0.12);
+}
+
 .menu-separator {
   height: 1px;
   background-color: var(--border-color);
-  margin: 6px 8px;
+  margin: 4px 8px;
 }
 
 /* Modal Dialgos: Add URL Modal overlay */

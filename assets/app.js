@@ -98,6 +98,7 @@ const el = {
   optCatFoldersToggle: document.getElementById('opt-cat-folders-toggle'),
   optNotifyToggle:     document.getElementById('opt-notify-toggle'),
   optSoundToggle:      document.getElementById('opt-sound-toggle'),
+  optVirusScanToggle:  document.getElementById('opt-virus-scan-toggle'),
   optConcurrent:       document.getElementById('opt-concurrent'),
   optConcurrentVal: document.getElementById('opt-concurrent-val'),
   optConnections: document.getElementById('opt-connections'),
@@ -115,6 +116,8 @@ const el = {
   propChecksumCard: document.getElementById('prop-checksum-card'),
   propChecksumInput: document.getElementById('prop-checksum-input'),
   propChecksumVerifyBtn: document.getElementById('prop-checksum-verify-btn'),
+  propScanCard:     document.getElementById('prop-scan-card'),
+  propScanBtn:      document.getElementById('prop-scan-btn'),
   propMediaSects: document.getElementById('media-info-sections'),
 
   // View menu (top nav)
@@ -906,6 +909,19 @@ function renderTable() {
       hashBadge = `<span class="hash-badge verifying">Verifying…</span>`;
     }
 
+    // Virus scan badge
+    let scanBadge = '';
+    if (dl.scanStatus === 'clean') {
+      scanBadge = `<span class="scan-badge clean" title="${escapeHtml((dl.scanEngine || 'Windows Defender') + ': No threats found')}">✓ Clean</span>`;
+    } else if (dl.scanStatus === 'threat') {
+      const threatLabel = dl.scanThreat || 'Threat detected';
+      scanBadge = `<span class="scan-badge threat" title="${escapeHtml((dl.scanEngine || 'Windows Defender') + ': ' + threatLabel)}">⚠ ${escapeHtml(threatLabel)}</span>`;
+    } else if (dl.scanStatus === 'scanning') {
+      scanBadge = `<span class="scan-badge scanning">Scanning…</span>`;
+    } else if (dl.scanStatus === 'error' || dl.scanStatus === 'unavailable') {
+      scanBadge = `<span class="scan-badge error" title="${escapeHtml(dl.scanDetail || 'Virus scan could not complete')}">! Scan failed</span>`;
+    }
+
     const qPosTag = qPos > 0 ? `<span class="row-queue-pos">#${qPos}</span>` : '';
 
     // Status text format
@@ -928,7 +944,7 @@ function renderTable() {
             <div class="file-icon">${getFileIcon(dl.name)}</div>
             <div class="file-info">
               <span class="file-title" data-full-name="${name}">${titleHtml}</span>
-              <span class="file-subtitle">${escapeHtml(getFileExtension(dl.name))}${hashBadge}</span>
+              <span class="file-subtitle">${escapeHtml(getFileExtension(dl.name))}${hashBadge}${scanBadge}</span>
               ${isDownloading ? `
                 <div class="progress-wrapper">
                   <div class="progress-track">
@@ -1214,11 +1230,64 @@ function setupEventListeners() {
     tr.classList.add('selected');
     updateToolbarState();
 
-    // Show Move Up / Move Down items only when this row is currently queued.
+    // Tailor the menu to the row's current download state so irrelevant actions
+    // (like Resume/Stop on a finished file or Open/Scan on an active transfer)
+    // do not clutter the menu.
+    const dl = downloads.find(d => d.id === id);
+    const status = dl ? dl.status : '';
+    const isFinished = status === 'finished';
+    const isActive = status === 'downloading' || status === 'queued';
+    const isStoppedOrFailed = status === 'stopped' || status === 'failed';
+    const hasPath = !!(dl && dl.path);
     const isQueued = typeof getQueuePosition === 'function' && getQueuePosition(id) > 0;
-    el.contextMenu.querySelectorAll('.ctx-queue-only').forEach(node => {
-      node.style.display = isQueued ? '' : 'none';
+
+    const visibility = {
+      'open':             isFinished,
+      'open-with':        isFinished,
+      'open-folder':      hasPath,
+      'rename':           isFinished,
+      'resume':           isStoppedOrFailed,
+      'stop':             isActive,
+      'redownload':       isFinished || isStoppedOrFailed,
+      'refresh-address':  isStoppedOrFailed,
+      'verify-checksum':  isFinished,
+      'scan-virus':       isFinished,
+      'add-queue':        !isFinished,
+      'queue-up':         isQueued,
+      'queue-down':       isQueued,
+      'delete':           true,
+      'delete-from-disk': !isActive && hasPath,
+      'properties':       true,
+    };
+
+    el.contextMenu.querySelectorAll('.menu-item').forEach(node => {
+      const act = node.getAttribute('data-action');
+      const show = Object.prototype.hasOwnProperty.call(visibility, act) ? visibility[act] : true;
+      node.style.display = show ? '' : 'none';
+      if (act === 'delete') {
+        const span = node.querySelector('span');
+        if (span) span.textContent = isQueued ? 'Remove from Queue' : 'Remove from List';
+      }
     });
+
+    // Hide leading, trailing, or consecutive separators left behind by hidden items.
+    const children = Array.from(el.contextMenu.children);
+    let sawVisibleItem = false;
+    let lastVisibleSep = null;
+    for (const child of children) {
+      if (child.classList.contains('menu-separator')) {
+        if (!sawVisibleItem || lastVisibleSep) {
+          child.style.display = 'none';
+        } else {
+          child.style.display = '';
+          lastVisibleSep = child;
+        }
+      } else if (child.style.display !== 'none') {
+        sawVisibleItem = true;
+        lastVisibleSep = null;
+      }
+    }
+    if (lastVisibleSep) lastVisibleSep.style.display = 'none';
 
     // Position and show menu
     el.contextMenu.style.display = 'flex';
@@ -1931,6 +2000,7 @@ const DEFAULT_OPTIONS = {
   categorizeFolders: false,
   notifyComplete: true,
   soundComplete: true,
+  autoVirusScan: true,
   maxConcurrent: 3,
   connections: 8,
   threshold: 10485760,
@@ -1967,6 +2037,9 @@ function applyOptionsToUI() {
   if (el.optSoundToggle) {
     el.optSoundToggle.classList.toggle('on', optionsCache.soundComplete !== false);
   }
+  if (el.optVirusScanToggle) {
+    el.optVirusScanToggle.classList.toggle('on', optionsCache.autoVirusScan !== false);
+  }
   if (el.optConcurrent) {
     const mc = getMaxConcurrent();
     el.optConcurrent.value = mc;
@@ -1993,6 +2066,9 @@ function saveOptions() {
   }
   if (el.optSoundToggle) {
     optionsCache.soundComplete = el.optSoundToggle.classList.contains('on');
+  }
+  if (el.optVirusScanToggle) {
+    optionsCache.autoVirusScan = el.optVirusScanToggle.classList.contains('on');
   }
   if (el.optConcurrent) {
     optionsCache.maxConcurrent = Math.max(1, Math.min(10, parseInt(el.optConcurrent.value, 10) || 3));
@@ -2252,6 +2328,58 @@ function renderPropChecksum(dl, liveRes) {
   el.propChecksumCard.innerHTML = propKvRowsHtml(rows);
 }
 
+function renderPropScan(dl) {
+  if (!el.propScanCard || !dl) return;
+  const rows = [];
+  const engine = dl.scanEngine || 'Windows Defender';
+  if (dl.scanStatus === 'scanning') {
+    rows.push(['Scan Status', `Scanning with ${engine}…`]);
+  } else if (dl.scanStatus === 'clean') {
+    rows.push(['Scan Status', `Clean (${engine} — no threats found)`]);
+  } else if (dl.scanStatus === 'threat') {
+    rows.push(['Scan Status', `THREAT DETECTED (${engine})`]);
+    if (dl.scanThreat) rows.push(['Threat', dl.scanThreat]);
+  } else if (dl.scanStatus === 'unavailable') {
+    rows.push(['Scan Status', dl.scanDetail || 'Windows Defender unavailable']);
+  } else if (dl.scanStatus === 'error') {
+    rows.push(['Scan Status', dl.scanDetail || 'Scan failed']);
+  } else {
+    rows.push(['Scan Status', dl.status === 'finished' ? 'Not scanned yet' : 'Available after download finishes']);
+  }
+  el.propScanCard.innerHTML = propKvRowsHtml(rows);
+  if (el.propScanBtn) {
+    el.propScanBtn.disabled = dl.status !== 'finished' || dl.scanStatus === 'scanning';
+  }
+}
+
+function triggerVirusScan(dl, manual) {
+  if (!dl || !dl.path) {
+    if (manual) showStatusToast('File path is not available.');
+    return;
+  }
+  if (dl.status !== 'finished') {
+    if (manual) showStatusToast('Download must finish before scanning.');
+    return;
+  }
+  if (typeof ScanFile !== 'function') {
+    if (manual) showStatusToast('Virus scan bridge is not available in preview mode.');
+    return;
+  }
+  dl.scanStatus = 'scanning';
+  dl.scanThreat = '';
+  dl.scanDetail = '';
+  dl._manualScan = !!manual;
+  saveData();
+  renderTable();
+  if (propCurrentDl && propCurrentDl.id === dl.id) {
+    renderPropScan(dl);
+  }
+  if (manual) {
+    showStatusToast(`Scanning ${dl.name} with Windows Defender…`);
+  }
+  ScanFile(dl.path, dl.id);
+}
+
 function triggerChecksumVerify(dl, expectedInput) {
   if (!dl || !dl.path) {
     showStatusToast('File path is not available.');
@@ -2290,6 +2418,7 @@ function openPropertiesModal(dl) {
   if (el.propChecksumInput) {
     el.propChecksumInput.value = dl.expectedHash || '';
   }
+  renderPropScan(dl);
   renderPropChecksum(dl, null);
   if (typeof VerifyChecksum === 'function' && dl.path && dl.status === 'finished' &&
       (!dl.actualHash || (dl.expectedHash && !dl.hashStatus))) {
@@ -2389,6 +2518,12 @@ function setupPropertiesEventListeners() {
       if (!propCurrentDl) return;
       const val = el.propChecksumInput ? el.propChecksumInput.value.trim() : '';
       triggerChecksumVerify(propCurrentDl, val);
+    });
+  }
+  if (el.propScanBtn) {
+    el.propScanBtn.addEventListener('click', () => {
+      if (!propCurrentDl) return;
+      triggerVirusScan(propCurrentDl, true);
     });
   }
   if (el.propChecksumInput) {
@@ -2660,8 +2795,8 @@ function setupOptionsEventListeners() {
     }
   });
 
-  // Start with Windows / Category folders / Notification / Sound toggles.
-  [el.optStartupToggle, el.optCatFoldersToggle, el.optNotifyToggle, el.optSoundToggle].forEach(tog => {
+  // Start with Windows / Category folders / Notification / Sound / Virus Scan toggles.
+  [el.optStartupToggle, el.optCatFoldersToggle, el.optNotifyToggle, el.optSoundToggle, el.optVirusScanToggle].forEach(tog => {
     if (tog) tog.addEventListener('click', () => tog.classList.toggle('on'));
   });
 
@@ -3875,7 +4010,7 @@ async function promptRemoveMissingFile(dl) {
   }
 }
 
-function openDownloadedFile(dl) {
+async function openDownloadedFile(dl) {
   if (!dl) return;
   if (dl.status !== 'finished') {
     showStatusToast('Cannot open. Download is not completed.');
@@ -3888,6 +4023,14 @@ function openDownloadedFile(dl) {
   if (typeof FileExists === 'function' && !FileExists(dl.path)) {
     promptRemoveMissingFile(dl);
     return;
+  }
+  if (dl.scanStatus === 'threat') {
+    const ok = await uiConfirmDanger(
+      'Threat Detected',
+      `Windows Defender flagged "${dl.name}" as a threat (${dl.scanThreat || 'Malware'}).\nAre you sure you want to open it?`,
+      'Open Anyway'
+    );
+    if (!ok) return;
   }
   if (typeof OpenFile !== 'function') {
     showStatusToast('Open file bridge is not available.');
@@ -3948,6 +4091,9 @@ async function handleContextMenuAction(action) {
       selected.hashStatus = '';
       selected.actualHash = '';
       selected.hashAlgo = '';
+      selected.scanStatus = '';
+      selected.scanThreat = '';
+      selected.scanDetail = '';
       selected.timeLeft = 'Connecting...';
       requestStart(selected);
       saveData();
@@ -4016,6 +4162,9 @@ async function handleContextMenuAction(action) {
       if (el.propChecksumInput) {
         setTimeout(() => { el.propChecksumInput.focus(); el.propChecksumInput.select(); }, 0);
       }
+      break;
+    case 'scan-virus':
+      triggerVirusScan(selected, true);
       break;
     case 'properties':
       openPropertiesModal(selected);
@@ -4519,6 +4668,14 @@ window.UI = {
         } else {
           showStatusToast('Download completed successfully.');
         }
+
+        if (optionsCache.autoVirusScan !== false && dl.path && typeof ScanFile === 'function') {
+          dl.scanStatus = 'scanning';
+          dl.scanThreat = '';
+          dl.scanDetail = '';
+          dl._manualScan = false;
+          ScanFile(dl.path, dl.id);
+        }
       } else if (kind === 'stopped') {
         // If the user paused and immediately re-queued this row before the
         // old run's stop event landed, do not clobber the queued state.
@@ -4637,6 +4794,49 @@ window.UI = {
     }
     if (propCurrentDl && propCurrentDl.id === requestId) {
       renderPropChecksum(propCurrentDl, res);
+    }
+  },
+
+  // 4f. Windows Defender virus scan result from ScanFile(path, id).
+  onVirusScan(requestId, json) {
+    let res = null;
+    try { res = JSON.parse(json); } catch (e) { res = null; }
+    if (!res) return;
+    const dl = downloads.find(d => d.id === requestId);
+    if (dl) {
+      const wasManual = !!dl._manualScan;
+      delete dl._manualScan;
+      dl.scanEngine = res.engine || 'Windows Defender';
+      dl.scanThreat = res.threat || '';
+      dl.scanDetail = res.detail || '';
+      if (res.status === 'clean') {
+        dl.scanStatus = 'clean';
+        if (wasManual) {
+          showStatusToast(`${dl.name}: Clean — no threats found.`);
+        }
+      } else if (res.status === 'threat') {
+        dl.scanStatus = 'threat';
+        const threatName = dl.scanThreat || 'Malware detected';
+        showStatusToast(`${dl.name}: THREAT DETECTED (${threatName})!`);
+        if (typeof NotifyComplete === 'function') {
+          NotifyComplete('Threat Detected', `${dl.name}: ${threatName}`, true, optionsCache.soundComplete !== false);
+        }
+      } else if (res.status === 'unavailable') {
+        dl.scanStatus = 'unavailable';
+        if (wasManual) {
+          showStatusToast(dl.scanDetail || 'Windows Defender is not available.');
+        }
+      } else {
+        dl.scanStatus = 'error';
+        if (wasManual) {
+          showStatusToast(dl.scanDetail || 'Virus scan failed.');
+        }
+      }
+      saveData();
+      renderTable();
+    }
+    if (propCurrentDl && propCurrentDl.id === requestId) {
+      renderPropScan(propCurrentDl);
     }
   },
 
